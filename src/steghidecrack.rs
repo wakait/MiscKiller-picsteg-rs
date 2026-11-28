@@ -21,8 +21,9 @@
 
 use libjpeg_turbo_rs::read_coefficients;
 use md5::compute as md5_compute;
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 /// steghide EmbData::Magic，24 bit（值 0x73688D，按 bit0=LSB 在前逐位比对）。
@@ -43,6 +44,25 @@ const LCG_C: u32 = 1;
 const TWO_POW_32: f64 = 4_294_967_296.0;
 /// JPEG 魔数 FF D8 FF。
 const JPEG_SIG: [u8; 3] = [0xFF, 0xD8, 0xFF];
+
+// ---- EmbData 头部字段常量（EmbData.h / EncryptionAlgorithm.h / EncryptionMode.h）----
+const ENC_ALGO_NONE: u32 = 0;
+const ENC_ALGO_RIJNDAEL128: u32 = 2;
+const ENC_MODE_CBC: u32 = 1;
+const ENC_ALGO_BITS: usize = 5; // EncryptionAlgorithm::IRep_size
+const ENC_MODE_BITS: usize = 3; // EncryptionMode::IRep_size
+const N_BITS_N_PLAIN: usize = 32;
+const N_BITS_N_UNCOMPRESSED: usize = 32;
+const N_BITS_CRC32: usize = 32;
+const AES_BLOCK_BYTES: usize = 16;
+
+/// 标准 JPEG zigzag 扫描表：库给出的块按 zigzag 序排列，`block[k]` 对应自然序
+/// （行优先）位置 `ZIGZAG[k]`。steghide/libjpeg 处理的是自然序块，故需据此映射回去。
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
 
 /// 爆破成功结果（Phase 1 仅含口令，不含明文）。
 #[derive(Debug, Clone)]
@@ -87,6 +107,10 @@ fn coef_to_embvalue(coef: i16) -> u8 {
 /// 线性化顺序为 分量 → 块 → 块内 64 系数（含 block[0] 直流 DC），与 libjpeg-turbo-rs
 /// 的 `components[].blocks` 布局对应；**仅跳过值为 0 的系数**。返回数组长度即
 /// stegseek 的 `numSamples`。
+///
+/// 注意：libjpeg-turbo-rs 的块按 **zigzag 序**给出，而 steghide/libjpeg 处理的是
+/// **自然序（行优先）**块，故先用 [`ZIGZAG`] 把每个块映射回自然序，否则靠后系数的
+/// 奇偶性会错位（magic 仅查前 72 个采样时不易暴露，完整提取必然失败）。
 fn collect_embedded_values(jpeg: &[u8]) -> anyhow::Result<Vec<u8>> {
     let coefficients =
         read_coefficients(jpeg).map_err(|e| anyhow::anyhow!("解析 JPEG DCT 系数失败：{e}"))?;
@@ -94,7 +118,12 @@ fn collect_embedded_values(jpeg: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut embedded = Vec::new();
     for component in &coefficients.components {
         for block in &component.blocks {
-            for &coef in &block[0..COEFF_PER_BLOCK] {
+            // zigzag 序 → 自然序：natural[ZIGZAG[k]] = block[k]
+            let mut natural = [0i16; COEFF_PER_BLOCK];
+            for (k, &v) in block.iter().enumerate() {
+                natural[ZIGZAG[k]] = v;
+            }
+            for &coef in &natural {
                 if coef != 0 {
                     embedded.push(coef_to_embvalue(coef));
                 }
@@ -202,6 +231,417 @@ pub fn crack_steghide(jpeg_path: &Path, wordlist: &Path) -> anyhow::Result<Optio
 
     println!("[-] 字典耗尽（{tried} 个密码），未命中");
     Ok(None)
+}
+
+// ============================ Phase 2：完整提取 ============================
+
+/// 完整提取结果（Phase 2）。
+#[derive(Debug, Clone)]
+pub struct SteghideExtract {
+    /// 还原出的嵌入文件内容
+    pub data: Vec<u8>,
+    /// 嵌入时记录的原始文件名（已剥离目录）
+    pub filename: String,
+    /// CRC32 校验是否通过（无校验时为 true）
+    pub checksum_ok: bool,
+    /// 是否使用了压缩
+    pub compressed: bool,
+}
+
+/// steghide Selector：由口令 seed 驱动的"随机组合的随机置换"（移植 Selector.cc）。
+///
+/// 增量 Fisher–Yates 风格，配合 `Y`/`Xreversed` 处理随机数碰撞，保证 `get(i)` 对
+/// `i in 0..maximum` 返回 `0..maximum-1` 的一个排列。
+struct Selector {
+    x: Vec<u32>,
+    y: Vec<u32>,
+    x_reversed: HashMap<u32, u32>,
+    state: u32,
+    maximum: u32,
+    num_in_array: u32,
+}
+
+impl Selector {
+    fn new(maximum: u32, seed: u32) -> Self {
+        Self {
+            x: Vec::new(),
+            y: Vec::new(),
+            x_reversed: HashMap::new(),
+            state: seed,
+            maximum,
+            num_in_array: 0,
+        }
+    }
+
+    /// PseudoRandomSource::getValue(n)：LCG 推进后缩放到 `[0, n)`。
+    fn get_value(&mut self, n: u32) -> u32 {
+        self.state = next_lcg(self.state);
+        ((n as f64) * (self.state as f64 / TWO_POW_32)) as u32
+    }
+
+    /// Selector::idxX：查找是否存在 `i < m` 使 `X[i] == v`。
+    fn idx_x(&self, v: u32, m: u32) -> Option<u32> {
+        self.x_reversed.get(&v).copied().filter(|&idx| idx < m)
+    }
+
+    /// Selector::setX（仅赋值，resize 统一在 calculate 入口处理，忠实原实现）。
+    fn set_x(&mut self, i: u32, v: u32) {
+        let i = i as usize;
+        if i >= self.x.len() {
+            self.x.resize(i + 1, 0);
+            self.y.resize(i + 1, 0);
+        }
+        self.x[i] = v;
+        self.x_reversed.insert(v, i as u32);
+    }
+
+    /// Selector::calculate：把 X/Y 计算到至少含下标 `m-1`。
+    fn calculate(&mut self, m: u32) {
+        let mut j = self.num_in_array;
+        if m > self.num_in_array {
+            self.num_in_array = m;
+            if m as usize > self.x.len() {
+                self.x.resize(m as usize, 0);
+                self.y.resize(m as usize, 0);
+            }
+        }
+        while j < m {
+            // k 取自 {j, ..., Maximum-1}
+            let k = j + self.get_value(self.maximum - j);
+            if let Some(i) = self.idx_x(k, j) {
+                // 碰撞：用 Y[i] 替代 k
+                let yv = self.y[i as usize];
+                self.set_x(j, yv);
+                if self.x[j as usize] > j {
+                    self.y[j as usize] = j;
+                }
+                if self.x[i as usize] > j {
+                    self.y[i as usize] = j;
+                    if let Some(l) = self.idx_x(self.y[i as usize], j) {
+                        self.y[i as usize] = self.y[l as usize];
+                    }
+                }
+            } else {
+                self.set_x(j, k);
+                self.y[j as usize] = j;
+            }
+            if self.x[j as usize] > j
+                && let Some(i) = self.idx_x(self.y[j as usize], j)
+            {
+                self.y[j as usize] = self.y[i as usize];
+            }
+            j += 1;
+        }
+    }
+
+    /// Selector::operator[]：返回第 i 个置换值（在 `0..maximum` 内）。
+    fn get(&mut self, i: u32) -> u32 {
+        assert!(i < self.maximum);
+        self.calculate(i + 1);
+        self.x[i as usize]
+    }
+}
+
+/// 小端位读取器：第 i 个 bit 为字节 `i/8` 的 `i%8` 位（LSB-first，对应 BitString）。
+struct BitReader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+    fn bit(&self, i: usize) -> u32 {
+        ((self.data[i / 8] >> (i % 8)) & 1) as u32
+    }
+    /// 读取从位偏移 `start` 起的 `len` 个 bit（len <= 32），LSB-first 拼成 u32。
+    fn value(&self, start: usize, len: usize) -> u32 {
+        let mut v = 0u32;
+        for i in 0..len {
+            v |= self.bit(start + i) << i;
+        }
+        v
+    }
+}
+
+/// 把 bit 向量按小端（bit i → 字节 i/8 的 bit i%8）打包为字节。
+fn pack_bits_le(bits: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, &b) in bits.iter().enumerate() {
+        out[i / 8] |= (b & 1) << (i % 8);
+    }
+    out
+}
+
+/// mhash KEYGEN_MCRYPT（无 salt，MD5）密钥派生：
+/// `key = MD5(pw) || MD5(pw || MD5(pw))`，mcrypt rijndael-128 取 32 字节 => AES-256。
+fn derive_key(passphrase: &[u8]) -> [u8; 32] {
+    let b1 = md5_compute(passphrase).0;
+    let mut chain_input = passphrase.to_vec();
+    chain_input.extend_from_slice(&b1);
+    let b2 = md5_compute(&chain_input).0;
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(&b1);
+    key[16..].copy_from_slice(&b2);
+    key
+}
+
+/// AES-256-CBC 解密（mcrypt 零填充，不剥离填充），`iv_ct` 为「16 字节 IV + 密文」。
+fn aes256_cbc_decrypt(key: &[u8; 32], iv_ct: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use aes::Aes256;
+    use aes::cipher::{BlockDecrypt, KeyInit};
+
+    if iv_ct.len() < AES_BLOCK_BYTES
+        || !(iv_ct.len() - AES_BLOCK_BYTES).is_multiple_of(AES_BLOCK_BYTES)
+    {
+        anyhow::bail!("加密区长度非法（IV+密文需为 16 字节对齐）");
+    }
+    let cipher = Aes256::new_from_slice(key).expect("AES-256 密钥恒为 32 字节");
+    let iv = &iv_ct[..AES_BLOCK_BYTES];
+    let ct = &iv_ct[AES_BLOCK_BYTES..];
+
+    let mut plain = vec![0u8; ct.len()];
+    let mut prev = iv.to_vec();
+    for (i, block) in ct.chunks(AES_BLOCK_BYTES).enumerate() {
+        let mut out = aes::cipher::generic_array::GenericArray::from([0u8; 16]);
+        out.copy_from_slice(block);
+        cipher.decrypt_block(&mut out);
+        for k in 0..AES_BLOCK_BYTES {
+            out[k] ^= prev[k];
+        }
+        plain[i * AES_BLOCK_BYTES..i * AES_BLOCK_BYTES + AES_BLOCK_BYTES].copy_from_slice(&out);
+        prev = block.to_vec();
+    }
+    Ok(plain)
+}
+
+/// mhash CRC32（非反射，poly=0x04C11DB7，init/xorout=0xFFFFFFFF），即 CRC-32/BZIP2。
+/// 经真实 libmhash 向量验证（"123456789" → 0xFC891918，"HELLO" → 0x73283245）。
+fn mhash_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// 用 Selector 从嵌入值数组复现完整 bit 流（每 3 个采样聚 1 bit），长度为 numSamples/3。
+fn extract_bitstream(embedded: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    let num_samples = embedded.len() as u32;
+    let mut selector = Selector::new(num_samples, md5_seed(passphrase));
+    let max_vertices = embedded.len() / SAMPLES_PER_VERTEX;
+    let mut bits = Vec::with_capacity(max_vertices);
+    let mut sv_idx = 0usize;
+    for _ in 0..max_vertices {
+        let mut ev: u32 = 0;
+        for _ in 0..SAMPLES_PER_VERTEX {
+            let sample_pos = selector.get(sv_idx as u32) as usize;
+            ev = (ev + embedded[sample_pos] as u32) % EMB_VALUE_MODULUS;
+            sv_idx += 1;
+        }
+        bits.push(ev as u8);
+    }
+    bits
+}
+
+/// 解析已还原的 payload bit 流（compression flag 已由调用方剥离），按
+/// checksum/CRC → 文件名('\\0' 结尾) → 数据 的顺序读取。
+/// `n_payload_bits` 为有效 bit 数（尾部可能有填充 bit）。
+fn parse_plain_payload(
+    payload_bits: &[u8],
+    n_payload_bits: usize,
+    compressed: bool,
+) -> anyhow::Result<SteghideExtract> {
+    let payload_bytes = pack_bits_le(&payload_bits[..n_payload_bits.min(payload_bits.len())]);
+    let rd = BitReader::new(&payload_bytes);
+    let mut pos = 0usize;
+
+    let has_checksum = rd.bit(pos) == 1;
+    pos += 1;
+
+    let mut checksum_ok = true;
+    let mut stored_crc: Option<u32> = None;
+    if has_checksum {
+        stored_crc = Some(rd.value(pos, N_BITS_CRC32));
+        pos += N_BITS_CRC32;
+    }
+
+    // 文件名：以 8-bit 0 结尾
+    let mut filename = Vec::new();
+    loop {
+        if pos + 8 > n_payload_bits {
+            anyhow::bail!("明文长度异常：文件名未正常结束（口令错误或数据损坏）");
+        }
+        let c = rd.value(pos, 8) as u8;
+        pos += 8;
+        if c == 0 {
+            break;
+        }
+        filename.push(c);
+    }
+    let filename = String::from_utf8_lossy(&filename).into_owned();
+
+    // 数据：剩余整字节
+    if !(n_payload_bits - pos).is_multiple_of(8) {
+        anyhow::bail!("嵌入数据长度非法（非字节对齐）");
+    }
+    let mut data = Vec::new();
+    while pos + 8 <= n_payload_bits {
+        data.push(rd.value(pos, 8) as u8);
+        pos += 8;
+    }
+
+    if let Some(crc) = stored_crc {
+        checksum_ok = mhash_crc32(&data) == crc;
+    }
+
+    Ok(SteghideExtract {
+        data,
+        filename,
+        checksum_ok,
+        compressed,
+    })
+}
+
+/// steghide 完整提取入口：给定 JPEG 与口令，还原嵌入文件（Phase 2）。
+///
+/// 流程：反 zigzag 构建非零系数嵌入值 → Selector 复现 bit 流 → 解析头部
+/// （magic/version/encinfo/NPlainBits）→ 必要时 AES-256-CBC 解密 → 必要时 zlib 解压
+/// → 读 checksum/CRC/文件名/数据。
+pub fn extract_steghide(jpeg_path: &Path, passphrase: &str) -> anyhow::Result<SteghideExtract> {
+    let raw =
+        fs::read(jpeg_path).map_err(|e| anyhow::anyhow!("无法读取图片 {:?}: {e}", jpeg_path))?;
+    if raw.len() < JPEG_SIG.len() || raw[0..3] != JPEG_SIG {
+        anyhow::bail!("steghide 提取仅支持 JPEG 输入（缺少 FF D8 FF 文件头）");
+    }
+
+    let embedded = collect_embedded_values(&raw)?;
+    let bits = extract_bitstream(&embedded, passphrase.as_bytes());
+    let stream_len = bits.len();
+
+    // ---- 头部解析（位偏移）----
+    if stream_len < N_BITS_MAGIC {
+        anyhow::bail!("载体过短，不含 steghide 嵌入数据");
+    }
+    let magic = {
+        let bytes = pack_bits_le(&bits[..N_BITS_MAGIC]);
+        BitReader::new(&bytes).value(0, N_BITS_MAGIC)
+    };
+    if magic != MAGIC {
+        anyhow::bail!(
+            "magic 校验失败（0x{:06X}），口令错误或非 steghide 嵌入数据",
+            magic
+        );
+    }
+    let mut p = N_BITS_MAGIC;
+
+    // version：unary，读到 0 结束（CodeVersion=0 时首个 bit 即 0）
+    while p < stream_len && bits[p] == 1 {
+        p += 1;
+    }
+    p += 1; // 结束位 0
+
+    if p + ENC_ALGO_BITS + ENC_MODE_BITS > stream_len {
+        anyhow::bail!("载体过短，无法读取加密信息");
+    }
+    let enc_bytes = pack_bits_le(&bits[p..p + ENC_ALGO_BITS + ENC_MODE_BITS]);
+    let enc_rd = BitReader::new(&enc_bytes);
+    let enc_algo = enc_rd.value(0, ENC_ALGO_BITS);
+    let enc_mode = enc_rd.value(ENC_ALGO_BITS, ENC_MODE_BITS);
+    p += ENC_ALGO_BITS + ENC_MODE_BITS;
+    if enc_algo != ENC_ALGO_NONE && enc_mode != ENC_MODE_CBC {
+        anyhow::bail!("暂仅支持 CBC 加密模式，读到模式 id={enc_mode}");
+    }
+
+    if p + N_BITS_N_PLAIN > stream_len {
+        anyhow::bail!("载体过短，无法读取明文长度");
+    }
+    let nplain_bytes = pack_bits_le(&bits[p..p + N_BITS_N_PLAIN]);
+    let n_plain_bits = BitReader::new(&nplain_bytes).value(0, N_BITS_N_PLAIN) as usize;
+    p += N_BITS_N_PLAIN;
+    if n_plain_bits == 0 {
+        anyhow::bail!("明文长度为 0，数据异常");
+    }
+
+    // ---- 取得 plain bit 流（加密则先解密）----
+    let plain_bits: Vec<u8> = if enc_algo == ENC_ALGO_NONE {
+        if p + n_plain_bits > stream_len {
+            anyhow::bail!("载体过短，明文区不完整");
+        }
+        bits[p..p + n_plain_bits].to_vec()
+    } else {
+        if enc_algo != ENC_ALGO_RIJNDAEL128 {
+            anyhow::bail!("暂仅支持默认 rijndael-128（AES）加密，读到算法 id={enc_algo}");
+        }
+        // mcrypt getEncryptedSize：16 字节 IV + ceil(n_plain_bits/128) 个块
+        let blocks = n_plain_bits.div_ceil(128);
+        let enc_total_bytes = AES_BLOCK_BYTES + blocks * AES_BLOCK_BYTES;
+        let enc_total_bits = enc_total_bytes * 8;
+        if p + enc_total_bits > stream_len {
+            anyhow::bail!("载体过短，加密区不完整");
+        }
+        // 加密区从位偏移 p 开始（可能非字节对齐），按位重打包为 IV+密文字节
+        let iv_ct = pack_bits_le(&bits[p..p + enc_total_bits]);
+        let key = derive_key(passphrase.as_bytes());
+        let decrypted = aes256_cbc_decrypt(&key, &iv_ct)?;
+        // 解密结果按 bit 展开回小端 bit 向量，再截断到 NPlainBits
+        let mut dec_bits = Vec::with_capacity(decrypted.len() * 8);
+        for byte in &decrypted {
+            for k in 0..8 {
+                dec_bits.push((byte >> k) & 1);
+            }
+        }
+        dec_bits.truncate(n_plain_bits);
+        dec_bits
+    };
+
+    // ---- 解析 plain 第一字节：compression flag ----
+    let compression_bit = plain_bits.first().copied().unwrap_or(0);
+    let is_compressed = compression_bit == 1;
+    let payload_bits: Vec<u8> = if is_compressed {
+        // compression(1) + NUncompressedBits(32) 之后才是 zlib 压缩数据
+        if plain_bits.len() < 1 + N_BITS_N_UNCOMPRESSED {
+            anyhow::bail!("压缩明文头部不完整");
+        }
+        let nunc_bytes = pack_bits_le(&plain_bits[1..1 + N_BITS_N_UNCOMPRESSED]);
+        let n_uncomp_bits = BitReader::new(&nunc_bytes).value(0, N_BITS_N_UNCOMPRESSED) as usize;
+        let comp_bytes = pack_bits_le(&plain_bits[1 + N_BITS_N_UNCOMPRESSED..]);
+        let mut decoder = flate2::read::ZlibDecoder::new(&comp_bytes[..]);
+        let mut uncompressed = Vec::new();
+        decoder
+            .read_to_end(&mut uncompressed)
+            .map_err(|e| anyhow::anyhow!("zlib 解压失败（口令错误或数据损坏）：{e}"))?;
+        // 解压结果按小端展开为 bit，长度须等于 NUncompressedBits
+        let mut ub = Vec::with_capacity(uncompressed.len() * 8);
+        for byte in &uncompressed {
+            for k in 0..8 {
+                ub.push((byte >> k) & 1);
+            }
+        }
+        if ub.len() < n_uncomp_bits {
+            anyhow::bail!(
+                "解压长度不足：期望 {n_uncomp_bits} bit，实际 {} bit",
+                ub.len()
+            );
+        }
+        ub.truncate(n_uncomp_bits);
+        ub
+    } else {
+        // 无压缩：去掉 compression flag 这 1 bit，其余即 checksum/filename/data
+        plain_bits[1..].to_vec()
+    };
+
+    // payload_bits 现在是 checksum/CRC/filename/data（无 compression 前缀）
+    // parse_plain_payload 从 checksum bit 开始读取
+    let payload_len = payload_bits.len();
+    parse_plain_payload(&payload_bits, payload_len, is_compressed)
 }
 
 #[cfg(test)]
@@ -314,5 +754,93 @@ mod tests {
         assert_eq!(embedded.len(), num_samples);
         // 能跑通 verify_magic 且不 panic 即证明索引全程合法
         let _ = verify_magic(777, &embedded);
+    }
+
+    // ---------------- Phase 2 纯函数测试 ----------------
+
+    #[test]
+    fn pack_bits_le_matches_lsb_first_layout() {
+        // bit0=1,bit3=1 => 字节 0b00001001 = 0x09
+        let bits = [1u8, 0, 0, 1, 0, 0, 0, 0, 1];
+        let packed = pack_bits_le(&bits);
+        assert_eq!(packed[0], 0x09);
+        assert_eq!(packed.len(), 2); // 9 bit -> 2 字节
+        assert_eq!(packed[1], 0x01);
+    }
+
+    #[test]
+    fn bit_reader_lsb_first_value() {
+        let bytes = [0x9Du8]; // 0b10011101，LSB-first
+        let rd = BitReader::new(&bytes);
+        assert_eq!(rd.bit(0), 1);
+        assert_eq!(rd.bit(1), 0);
+        assert_eq!(rd.bit(7), 1);
+        // 读低 4 bit：位 0..3 = 1,0,1,1 => 1+4+8=13
+        assert_eq!(rd.value(0, 4), 0x0D);
+    }
+
+    #[test]
+    fn mhash_crc32_matches_libmhash_vectors() {
+        // 真实 libmhash MHASH_CRC32 实测向量（非 zlib 变体）
+        assert_eq!(mhash_crc32(b""), 0x0000_0000);
+        assert_eq!(mhash_crc32(b"123456789"), 0xFC89_1918);
+        assert_eq!(mhash_crc32(b"HELLO"), 0x7328_3245);
+    }
+
+    #[test]
+    fn derive_key_is_chained_md5_32_bytes() {
+        let pw = b"ctf123";
+        let key = derive_key(pw);
+        let b1 = md5_compute(pw).0;
+        let mut chain = pw.to_vec();
+        chain.extend_from_slice(&b1);
+        let b2 = md5_compute(&chain).0;
+        assert_eq!(&key[..16], &b1);
+        assert_eq!(&key[16..], &b2);
+        // 与真实 libmhash/mcrypt 对照得到的权威 32 字节密钥
+        assert_eq!(
+            key,
+            [
+                0xdb, 0xe4, 0x0f, 0x06, 0x27, 0xe6, 0xf4, 0xe1, 0x96, 0x7c, 0xd6, 0x7c, 0x83, 0x5a,
+                0x11, 0x9b, 0xca, 0x79, 0x49, 0x3f, 0xd4, 0x47, 0x68, 0x24, 0x77, 0x03, 0x77, 0x4a,
+                0x87, 0x09, 0xf1, 0x6a,
+            ]
+        );
+    }
+
+    #[test]
+    fn selector_is_a_permutation() {
+        // Selector(n, seed) 的输出必须是 0..n 的一个排列（无重复、无越界）
+        let maximum = 500u32;
+        let mut sel = Selector::new(maximum, 0x1234_5678);
+        let mut seen = vec![false; maximum as usize];
+        for i in 0..maximum {
+            let v = sel.get(i);
+            assert!(v < maximum, "值越界: {v} >= {maximum}");
+            assert!(!seen[v as usize], "出现重复值 {v}");
+            seen[v as usize] = true;
+        }
+        assert!(seen.iter().all(|&x| x));
+    }
+
+    #[test]
+    fn selector_deterministic_and_seed_sensitive() {
+        let mut a = Selector::new(300, 42);
+        let mut b = Selector::new(300, 42);
+        let va: Vec<u32> = (0..300).map(|i| a.get(i)).collect();
+        let vb: Vec<u32> = (0..300).map(|i| b.get(i)).collect();
+        assert_eq!(va, vb);
+        let mut c = Selector::new(300, 43);
+        let vc: Vec<u32> = (0..300).map(|i| c.get(i)).collect();
+        assert_ne!(va, vc);
+    }
+
+    #[test]
+    fn zigzag_table_is_valid_permutation() {
+        let mut sorted = ZIGZAG;
+        sorted.sort_unstable();
+        assert_eq!(sorted.to_vec(), (0..64usize).collect::<Vec<_>>());
+        // 标准 JPEG zigzag 前几项
+        assert_eq!(&ZIGZAG[..8], &[0, 1, 8, 16, 9, 2, 3, 10]);
     }
 }

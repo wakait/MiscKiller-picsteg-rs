@@ -139,11 +139,19 @@ struct Cli {
     #[arg(long = "steghide-crack", action = ArgAction::SetTrue)]
     steghide_crack: bool,
 
+    /// 用已知口令完整提取 steghide JPEG 嵌入文件（Selector+AES+zlib，还原明文）
+    #[arg(long = "steghide-extract", action = ArgAction::SetTrue)]
+    steghide_extract: bool,
+
+    /// steghide 提取所用口令（配合 --steghide-extract）
+    #[arg(long = "steghide-password")]
+    steghide_password: Option<String>,
+
     /// 爆破字典文件，每行一个候选密码（配合 --crack / --steghide-crack）
     #[arg(long = "wordlist")]
     wordlist: Option<PathBuf>,
 
-    /// 命中后将明文写入该文件（配合 --crack；--steghide-crack 暂不产出明文）
+    /// 明文输出路径（--crack 解密明文；--steghide-extract 提取的嵌入文件）
     #[arg(long = "crack-out")]
     crack_out: Option<PathBuf>,
 
@@ -227,6 +235,11 @@ fn main() -> anyhow::Result<()> {
     // steghide JPEG 口令 magic 爆破模式
     if cli.steghide_crack {
         return run_steghide_crack(&cli);
+    }
+
+    // steghide JPEG 完整提取模式
+    if cli.steghide_extract {
+        return run_steghide_extract(&cli);
     }
 
     // 一键 CTF 流水线（内部有序调用各分析模块）
@@ -373,6 +386,47 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 执行 steghide JPEG 完整提取（已知口令，还原嵌入文件）
+fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
+    let password = cli.steghide_password.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("--steghide-extract 模式必须提供 --steghide-password <口令>")
+    })?;
+
+    let extracted = steghidecrack::extract_steghide(&cli.input, password)?;
+
+    println!(
+        "{} 原始文件名={:?} 大小={} 字节 压缩={} CRC32={}",
+        "[+] steghide 提取成功：".bright_green().bold(),
+        extracted.filename,
+        extracted.data.len(),
+        extracted.compressed,
+        if extracted.checksum_ok {
+            "通过"
+        } else {
+            "未通过/无校验"
+        }
+    );
+    if !extracted.checksum_ok {
+        println!(
+            "{}",
+            "[!] CRC32 校验未通过，提取数据可能已损坏或口令有误。".bright_yellow()
+        );
+    }
+
+    // 输出文件名：优先 --crack-out，否则用嵌入文件名，都没有则默认 steghide_out.bin
+    let out_path = cli.crack_out.clone().unwrap_or_else(|| {
+        if extracted.filename.is_empty() {
+            PathBuf::from("steghide_out.bin")
+        } else {
+            PathBuf::from(&extracted.filename)
+        }
+    });
+    std::fs::write(&out_path, &extracted.data)
+        .map_err(|e| anyhow::anyhow!("无法写入输出文件 {:?}: {e}", out_path))?;
+    println!("{} {:?}", "[i] 已写出嵌入文件：".bright_black(), out_path);
+    Ok(())
+}
+
 /// 执行 steghide JPEG 口令 magic 字典爆破（stegseek 式快速校验，仅还原口令）
 fn run_steghide_crack(cli: &Cli) -> anyhow::Result<()> {
     let wordlist = cli
@@ -391,7 +445,7 @@ fn run_steghide_crack(cli: &Cli) -> anyhow::Result<()> {
             );
             println!(
                 "{}",
-                "[i] magic 校验为高置信候选（24-bit，存在理论假阳性），可用 `steghide info -p <口令>` 复核；明文提取将在后续版本支持。"
+                "[i] magic 校验为高置信候选（24-bit，存在理论假阳性），可用 --steghide-extract 配合该口令直接提取明文。"
                     .bright_black()
             );
             Ok(())

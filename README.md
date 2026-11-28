@@ -20,7 +20,7 @@
 | 文件雕刻/分离 | foremost、binwalk | 内置 13 种文件签名，识别追加或嵌套的嵌入文件并可导出 |
 | PNG 宽高爆破 | stegsolve | 基于 IHDR 的 CRC32 还原被篡改的真实宽高，并可写回修复 |
 | 加密载荷爆破 | stegseek | 针对 OpenStego 载荷进行字典攻击（PBKDF2 + AES） |
-| steghide 口令爆破 | stegseek | 对 steghide JPEG 做 stegseek 式 magic 快速校验字典攻击（MD5 + LCG，无需 AES 解密，仅还原口令） |
+| steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
@@ -126,9 +126,11 @@ misc_killer_picsteg_rs --crack --wordlist 字典.txt 加密图片.png
 misc_killer_picsteg_rs --crack --wordlist 字典.txt --crack-out 明文.bin 加密图片.png
 ```
 
-### steghide JPEG 口令爆破
+### steghide JPEG 口令爆破与完整提取
 
-针对用 `steghide embed` 加密嵌入的 JPEG（CTF 常见），工具对标 stegseek 做 **magic 快速校验**：用每个候选口令的 MD5 派生 PRNG seed，复现 steghide 在 DCT 系数上的采样路径，校验其中的 24-bit magic——整个过程**不做 AES 解密、不还原明文**，单候选开销极低，适合大字典。
+针对用 `steghide embed` 加密嵌入的 JPEG（CTF 常见），工具提供两种能力：
+
+**① 口令爆破（`--steghide-crack`）**：对标 stegseek 做 **magic 快速校验**。用每个候选口令的 MD5 派生 PRNG seed，复现 steghide 在 DCT 系数上的采样路径，校验其中的 24-bit magic——**不做 AES 解密、不还原明文**，单候选开销极低，适合大字典。
 
 ```bash
 misc_killer_picsteg_rs --steghide-crack --wordlist 字典.txt 隐写.jpg
@@ -140,10 +142,24 @@ misc_killer_picsteg_rs --steghide-crack --wordlist 字典.txt 隐写.jpg
 [i] 可用非零 DCT 系数（numSamples）= 6744，magic 需采样 72 个
 [+] 命中！共尝试 4 个密码
 [+] steghide 口令命中： password="ctf123"（共尝试 4 个候选）
-[i] magic 校验为高置信候选（24-bit，存在理论假阳性），可用 `steghide info -p <口令>` 复核；明文提取将在后续版本支持。
+[i] magic 校验为高置信候选（24-bit，存在理论假阳性），可用 --steghide-extract 配合该口令直接提取明文。
 ```
 
-> **能力边界**：该模式仅支持 **JPEG**，仅输出**口令**、不还原嵌入明文（完整 AES-CBC 解密与 zlib 解压留待后续版本）；magic 为 24-bit 概率校验，存在约 2^-24 的理论假阳性，建议用 `steghide info -p` 或 `stegseek` 复核；能否命中取决于字典是否包含正确口令。该模式不挂入 `--analyze`（爆破依赖外部字典，属主动攻击）。
+**② 完整提取（`--steghide-extract`）**：拿到口令后，纯 Rust 复刻 steghide 的完整提取通路并还原嵌入文件——反 zigzag 重建自然序非零系数 → Selector 置换复现 bit 流 → 解析 EmbData 头部 → AES-256-CBC 解密（mcrypt 零填充，IV 前置于密文）→ zlib 解压 → mhash CRC32 校验 → 还原原始文件名与数据。
+
+```bash
+# 提取嵌入文件，默认按嵌入时的原始文件名写出，也可用 --crack-out 指定路径
+misc_killer_picsteg_rs --steghide-extract --steghide-password ctf123 隐写.jpg --crack-out 明文.bin
+```
+
+输出示例：
+
+```text
+[+] steghide 提取成功： 原始文件名="msg250.txt" 大小=240 字节 压缩=true CRC32=通过
+[i] 已写出嵌入文件： "明文.bin"
+```
+
+> **能力边界**：两种模式均仅支持 **JPEG**。爆破模式只输出口令、不还原明文，magic 为 24-bit 概率校验（约 2^-24 理论假阳性），能否命中取决于字典覆盖。提取模式仅支持 steghide 默认的 rijndael-128（AES-256 密钥、128-bit 块）CBC 加密与 zlib 压缩，CRC32 采用 mhash 变体（与 zlib CRC 不同，工具已对齐）；口令错误会在 magic 校验处直接失败。两者都不挂入 `--analyze`（依赖外部口令/字典，属主动操作）。
 
 ## LSB 卡方（chi-square）统计攻击
 
@@ -270,8 +286,10 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--fix-ihdr-out <路径>` | 将修复后的 PNG 写入该路径 |
 | `--crack` | 启用 OpenStego 字典爆破 |
 | `--steghide-crack` | 启用 steghide JPEG 口令 magic 快速校验爆破（仅输出口令，仅 JPEG） |
+| `--steghide-extract` | 用已知口令完整提取 steghide JPEG 嵌入文件（Selector+AES+zlib） |
+| `--steghide-password <口令>` | steghide 完整提取所用口令（配合 `--steghide-extract`） |
 | `--wordlist <文件>` | 爆破所用字典文件（配合 `--crack` / `--steghide-crack`） |
-| `--crack-out <路径>` | 将 OpenStego 解密得到的明文写入该路径（`--steghide-crack` 暂不产出明文） |
+| `--crack-out <路径>` | 明文输出路径（OpenStego 解密明文，或 steghide 提取的嵌入文件） |
 | `--jsteg` | 启用 JPEG JSteg（DCT 域 LSB）检测与载荷提取 |
 | `--jsteg-out <路径>` | 将 JSteg 提取的原始字节写入该路径 |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
@@ -293,7 +311,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **宽高爆破**：PNG 的 IHDR 块自带 CRC32 校验。篡改宽高会使校验失配，工具遍历候选宽高并重算 CRC，找到与文件内校验值一致的组合即为真实尺寸。
 - **文件雕刻**：依据各类文件的固定起始魔数（及部分格式的结束标记）在原始字节中定位嵌入文件，不依赖文件扩展名。
 - **字典爆破**：OpenStego 使用固定盐值与低迭代次数的 PBKDF2 派生密钥，再以 AES-CBC 加密。工具逐个尝试字典中的密码，通过填充合法性与解压结果判断是否命中。
-- **steghide 口令爆破**：对每个候选口令计算 MD5，把 16 字节摘要按 4 个小端 u32 异或折叠为 PRNG seed；再用 32 位 LCG（A=1367208549，C=1，模 2³²）复现 steghide 在非零 DCT 系数（含 DC，仅跳过零系数）上的采样路径，每 3 个采样聚成 1 bit，与嵌在系数里的 24-bit magic 逐位比对。无需 AES 解密即可高置信判定口令，命中后由用户用 steghide/stegseek 复核并提取明文。
+- **steghide 口令爆破**：对每个候选口令计算 MD5，把 16 字节摘要按 4 个小端 u32 异或折叠为 PRNG seed；再用 32 位 LCG（A=1367208549，C=1，模 2³²）复现 steghide 在非零 DCT 系数（含 DC，仅跳过零系数）上的采样路径，每 3 个采样聚成 1 bit，与嵌在系数里的 24-bit magic 逐位比对。无需 AES 解密即可高置信判定口令。
+- **steghide 完整提取**：libjpeg-turbo-rs 输出的是 zigzag 序系数块，先按标准 zigzag 表映射回 steghide/libjpeg 使用的自然序，再构建非零系数嵌入值数组（`|系数| % 2`）。用口令 seed 经 Selector（LCG 驱动的增量置换，带碰撞处理）把采样位置还原为 bit 流，按 EmbData 状态机读出 magic/版本/加密信息/明文长度。加密样本的密钥为 `MD5(口令) ‖ MD5(口令‖MD5(口令))` 共 32 字节（AES-256），密文前置 16 字节随机 IV、mcrypt 零填充，CBC 解密后按标志位做 zlib 解压，再读 mhash 变体 CRC32（非反射，poly=0x04C11DB7，init/xorout=0xFFFFFFFF）、原始文件名与数据；提取结果已与官方 stegseek 逐字节对齐。
 - **JSteg 提取**：直接读取量化后的 DCT 系数，跳过 DC 与 `0/1/-1` 的 AC 系数，对其余系数取绝对值最低位，按分量、块、zigzag 顺序还原比特流并打包为字节。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 
