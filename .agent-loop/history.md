@@ -274,3 +274,27 @@
   4. PowerShell 内联含 `$()`/`${}`/管道的命令必被外层 PowerShell 截胡，复杂逻辑一律写 `.local-logs/*.sh`（先 `sed -i 's/\r$//'`）再 bash 执行
 - **能力红线（已写入代码注释与 README）**: 仅 JPEG、仅还原口令不产出明文；magic 为 24-bit 概率校验，理论假阳性约 2^-24，建议 `steghide info -p` 复核；命中依赖字典覆盖
 - **下一步行动**: Phase 1 目标达成、四平台云端验证通过。Phase 2（另立计划）：完整明文提取——Selector 图论匹配 + AES-128-CBC 解密 + zlib 解压 + EmbData 头部状态机。其余候选：wbStego 提取、Node.js 20→24 actions 升级
+
+### Iteration #15 - steghide 完整提取 Phase 2（Selector+AES-256-CBC+zlib）（2026-11-29）
+- **Commit**: 6745a00（分支 agent/steghide-crack，基于 #14 的 ead323f/b3f3ab8）
+- **改动要点**（steghidecrack.rs +532 行，新增 7 个单测，累计 81 测试全过）:
+  - 新增 `--steghide-extract --steghide-password <口令>`（`--crack-out` 指定输出，缺省用嵌入原始文件名），纯 Rust 完整还原嵌入文件；与 `--steghide-crack` 并列、均不挂 `--analyze`
+  - 新增 Selector 置换（移植 Selector.cc：LCG 驱动增量 Fisher–Yates + Y/Xreversed 碰撞处理，输出 `0..n` 排列）、EmbData 位读取状态机、AES-256-CBC、zlib、mhash CRC32、小端 BitReader/pack_bits_le
+  - 重构 `collect_embedded_values`：**反 zigzag 修正**（见根因 1），Phase 1/2 共用同一份自然序嵌入值数组
+- **CI 状态**: run 46197038825（build-loop）四平台全 success，watch 退出码 0；仅 Node.js 20 弃用警告（用户已多次明确暂缓）
+- **本地+云端回环（8 用例全过）**: ①加密+压缩 ctf123 样本提取 240 字节，与 stegseek `--crack` 黄金结果 `cmp` 逐字节一致、CRC32 通过；②新建 secret99 加密样本还原 KNOWN_PLAINTEXT...；③无加密无压缩样本还原 HELLO（文件名 secret.txt，CRC 通过）；④无加密有压缩样本还原 ZLIB_TEST_PAYLOAD...；⑤错误口令 magic 失败 Exit1；⑥PNG 输入中文 bail；⑦缺口令参数报错；⑧Phase 1 爆破回归仍命中 ctf123。云端 Windows 产物 fetch_run 同样逐字节一致、Exit0、无 PANIC/ERROR，日志 `.local-logs/run_20261129_063310.log`
+- **根因诊断（均经真实 libmhash/libmcrypt/libjpeg + stegseek 实证，非推测）**:
+  1. **zigzag 序陷阱（最关键）**：libjpeg-turbo-rs 的块按 **zigzag 序**输出，steghide/libjpeg 处理**自然序（行优先）**块；必须 `natural[ZIGZAG[k]]=block[k]` 映射回去。Phase 1 因 magic 仅查前 72 采样而"碰巧"通过，完整提取在靠后系数必错位（实测两种顺序 50+ 处奇偶差异）
+  2. **加密是 AES-256 不是 AES-128**：mcrypt rijndael-128 块 16 字节但 `key_size=32`；密钥来自 mhash KEYGEN_MCRYPT（id=0，无 salt，MD5）：`key = MD5(pw) ‖ MD5(pw ‖ MD5(pw))`（注意 pw 在前），Rust aes 0.8 `Aes256` 解密与真实 mcrypt 自测向量逐字节一致
+  3. **mhash 常量实证**：MHASH_MD5 的 id=1（非想当然的 2，2 实为 SHA1）；KEYGEN_MCRYPT id=0
+  4. **CBC 密文前置 16 字节随机 IV**，mcrypt **零填充非 PKCS7**；加密区在主位流中从非字节对齐的 bit65 开始，必须按位重打包，不能按字节向下取整
+  5. **CRC32 是 mhash 变体不是 zlib**：poly=0x04C11DB7、init/xorout=0xFFFFFFFF、不反射（CRC-32/BZIP2），实测 "HELLO"→0x73283245、"123456789"→0xFC891918，与 zlib CRC 完全不同
+  6. **压缩字段顺序**：compression flag → NUncompressedBits(32) → zlib 数据；checksum/CRC/filename/data 全部在**解压后**的明文里（早期在压缩前读 checksum 导致错位）
+  7. BitString 为**小端 LSB-first**位编码（首 bit 是首字节 LSB）
+- **环境/方法备忘**:
+  1. 无 mhash/mcrypt 头文件时 `apt-get download libmhash-dev libmcrypt-dev` + `dpkg-deb -x` 仅解包不安装，用 `-I/tmp/.../usr/include` 编译参照程序；运行库系统自带 libmhash.so.2/libmcrypt.so.4，`-l:libxxx.so.2` 直链
+  2. WSL 环境变量不传入 Windows exe（interop 隔离），原型对照一律走命令行位置参数而非 env var
+  3. clippy 1.100 新增拦截：collapsible_if（`if a && let Some(..)=..` 合并）、manual_div_ceil（`.div_ceil()`）、manual_is_multiple_of、needless_late_init（if 表达式直接赋值）
+  4. 调试期 8 个临时 example 原型已全部删除（examples/ 目录移除），研究用 C++/脚本均留在 gitignored 的 .local-logs/
+- **能力红线（已写入代码注释与 README）**: 仅 JPEG；仅支持默认 rijndael-128(AES-256 密钥)CBC + zlib；非该算法 id 给出明确中文报错；口令错误在 magic 处失败；Selector 仅覆盖 JPEG 采样通路（BMP/WAV 未实现）
+- **下一步行动**: steghide 口令爆破+完整提取双能力闭环且与 stegseek 逐字节对齐，留在 agent/steghide-crack 未合并 main。其余候选：wbStego 提取、Node.js 20→24 actions 升级、BMP/WAV 载体的 steghide 通路（需另建 SampleValue 适配）
