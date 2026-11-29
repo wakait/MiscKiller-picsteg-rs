@@ -373,5 +373,6 @@
 - **验证**: Windows fmt/Clippy/debug/release 全过（98 单测 + 15 集成）；WSL Kali 全过（99 + 19）。E 盘写满后仅清理本次新建 worktree 的 debug 缓存，Linux 构建改到 WSL ext4，未删除既有证据。Windows release SHA-256 `0d8fd474ec0b6562b266d8753b9c56b59d499079d2d52a95ff7647f5081aafa6`；Linux release `8b623b3efbe73f029823243e7a9d5f9398dbd7438f61b289f55fa23c1a5c3c03`
 - **整合候选复验**: `21d0e46` 将 BMP 载体支持融入 Phase 2+ 安全加固基线并新增 7 个 BMP 单测；在 `f4d5fc1` 源码上重新执行 fmt、Clippy `-D warnings`、Windows debug/release 全量测试（117 单测 + 15 集成）及 WSL Kali 全量测试（118 单测 + 19 集成），均零失败。该结果覆盖整合后的 JPEG/BMP 采样参数分派及既有口令爆破、完整提取、别名防护回归
 - **样本与边界**: smooth 样本 240B 与黄金文件 SHA-256 `6f3a63dac3f73330c2b8fb984d58dbd9101ffd4579d4a45342484418cf34b4e4` 一致；legacy 样本 41B 与 stegseek SHA-256 `f2c27a4af0cba22875b1dbde156d6c64522d20261ef27944f25e1e9a3c04d564` 一致。Windows 创建符号链接被权限拒绝，未提权，Windows 动态链接行为不作已实测声明。并发目录篡改 TOCTOU 仍超出既定威胁模型
-- **同步状态**: 最小整改已纳入 `agent/integration` 的 `21d0e46`，BMP 并行整合亦已完成本地全量复验；按用户指令推送集成分支并清理可再生产物，不推送 main、不开 PR、不发布。推送后的完整 CI 结果另行登记
+- **同步状态**: 最小整改已纳入 `agent/integration` 的 `21d0e46`，BMP 并行整合亦已完成本地全量复验；集成分支已推送至 `origin/agent/integration`（`8d466a3`），不推送 main、不开 PR、不发布。推送后的完整 CI 结果另行登记
+- **本地清理**: 按用户指令删除 `target/`、`.local-logs/`、同级 `_verify_v020/`、四个临时 worktree（`wt-node24`、`wt-steghide-bmp`、`wt-wbstego`、`wt-verify`）及 WSL `/home/kali/target-wt-verify`；保留受 Git 跟踪的源码、测试、样本与文档。本地日志和二进制不再作为可复核交付证据，后续以对应提交的 CI 结果为准
 - **GATE**: 维持 RECHECK；隔离 VM 首跑、快照/回滚、零外联 pcap 仍缺，禁止进入交付包
