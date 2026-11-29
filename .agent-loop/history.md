@@ -417,3 +417,13 @@
 - **验证**: Windows 118 单测 + 15 steghide 集成 + 8 wbstego 集成全过；四算法样本字典爆破均命中口令 `1` 且正确跳过前 4 个干扰口令；未命中、无加密帧、写盘路径全部符合预期
 - **云端**: build-loop run `46219663825` 四平台 success、`annotations=0`；云端 Windows 产物复验 Rijndael 样本 3 候选命中 `1`（强命中）、Blowfish 字典未命中路径正确
 - **下一步行动**: 合并 `agent/wbstego-crack` 到 main；后续可选：2.x/3.x 遗留格式、GATE 隔离 VM 动态证据、发布 v0.3.1
+
+### Iteration #23 - 三任务并行的第二轮多 agent 推进（2026-11-29，进行中）
+- **背景**: 用户再次要求“派发多个 agent 同时推进”。从 main `edec2cd` 切三个独立 worktree，任务全部为**新建独立模块**，文件级零冲突；三个子代理均被要求只提交新模块 + 模块内测试，不改 `src/main.rs`/`README.md`/`Cargo.toml`/本历史文件，CLI 接线由主流程在合并后统一完成
+- **并行任务**:
+  - `agent/wbstego-legacy`（worktree `wt-legacy`）：wbStego 2.x/3.x control-byte/mix 遗留帧解密，新建 `src/wbstego_legacy.rs`；依据官方 `EncryptedDataFile.pas`（Crypt/Unmix/ExtractPassword）与 `MLKBBSGenerator.pas`，需复刻 Delphi 32 位有符号整数溢出、银行家舍入等语义；验证样本 `wbsteg_enc_pass_pass.bmp`（0x80/pass）、`wbsteg_mix_pass_1.bmp`（0x40/1）等
+  - `agent/camouflage-extract`（worktree `wt-camouflage`）：Camouflage 附加数据检测与隐藏文件还原，新建 `src/camouflage.rs`；IEND 后数据 + 固定负偏移元数据 + key.py 循环 XOR；验证样本 `samples/camouflage.png`、`samples/camouflage-password.png`；key 体积方案需在报告中决策
+  - `agent/f5-extract`（worktree `wt-f5`）：F5 JPEG 隐写确定性提取，新建 `src/f5.rs`；矩阵编码 + shrinkage + permutation，需以 Andreas Westfeld 参考实现为准；验证样本 `samples/f5_embedded.jpg`
+- **质量门禁**: 每个子代理须在各自 worktree 跑 `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test` / `cargo build --profile dev-release` 全绿后提交推送各自分支
+- **主流程约定**: 不重复子代理工作、不预改 `main.rs`；待三方完成后逐个独立验证（云端 CI + 真实样本端到端），再统一接线 `--wbstego-legacy` / `--camouflage` / `--f5` 并合并 main
+- **状态**: 三个子代理后台运行中，尚无提交
