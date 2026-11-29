@@ -152,7 +152,7 @@ struct Cli {
     #[arg(long = "steghide-password")]
     steghide_password: Option<String>,
 
-    /// 爆破字典文件，每行一个候选密码（配合 --crack / --steghide-crack）
+    /// 爆破字典文件，每行一个候选密码（配合 --crack / --steghide-crack / --wbstego-crack）
     #[arg(long = "wordlist")]
     wordlist: Option<PathBuf>,
 
@@ -203,6 +203,10 @@ struct Cli {
     /// wbStego4 隐写载荷提取（BMP/PNG；加密帧需配合 --wbstego-password）
     #[arg(long = "wbstego-extract", action = ArgAction::SetTrue)]
     wbstego_extract: bool,
+
+    /// wbStego4 加密帧口令字典爆破（配合 --wordlist；启发式判定，命中后可用 --wbstego-out 写出正文）
+    #[arg(long = "wbstego-crack", action = ArgAction::SetTrue)]
+    wbstego_crack: bool,
 
     /// wbStego 加密载荷的解密口令（配合 --wbstego-extract；支持 Blowfish/Twofish/CAST128/Rijndael）
     #[arg(long = "wbstego-password")]
@@ -287,6 +291,11 @@ fn main() -> anyhow::Result<()> {
     // wbStego4 载荷提取（BMP/PNG 像素 LSB，独立模式）
     if cli.wbstego_extract {
         return run_wbstego_extract(&cli);
+    }
+
+    // wbStego4 加密帧口令字典爆破
+    if cli.wbstego_crack {
+        return run_wbstego_crack(&cli);
     }
 
     // JPEG DCT 域隐写盲检测（F5/steghide）
@@ -871,6 +880,65 @@ fn run_wbstego_extract(cli: &Cli) -> anyhow::Result<()> {
     } else {
         // 未指定输出文件时直接打印原始载荷，便于管道处理
         std::io::stdout().write_all(&payload.body)?;
+    }
+    Ok(())
+}
+
+/// wbStego4 加密帧口令字典爆破（启发式：扩展名标记 + 可打印比例/文件魔数）。
+fn run_wbstego_crack(cli: &Cli) -> anyhow::Result<()> {
+    let wordlist = cli
+        .wordlist
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("--wbstego-crack 模式必须提供 --wordlist <字典文件>"))?;
+    let raw = std::fs::read(&cli.input)?;
+    if !(raw.starts_with(b"BM") || raw.starts_with(&[0x89, b'P', b'N', b'G'])) {
+        anyhow::bail!("--wbstego-crack 仅支持 BMP/PNG 输入（缺少 BM/PNG 魔数）");
+    }
+
+    let img = imageio::Image::load(&cli.input)?;
+    let hit = wbstego::crack(&img, &cli.input, wordlist)?;
+    let Some(hit) = hit else {
+        return Ok(());
+    };
+
+    let marker = String::from_utf8_lossy(&hit.ext);
+    println!(
+        "{}",
+        format!(
+            "[+] wbStego 候选口令： password={:?}（算法 id={}，共尝试 {} 个候选）",
+            hit.password, hit.algorithm, hit.tried
+        )
+        .bright_green()
+    );
+    println!(
+        "{}",
+        format!("    扩展名标记={marker:?} 正文 {} 字节", hit.body.len()).bright_black()
+    );
+    if hit.strong {
+        println!(
+            "{}",
+            "[i] 判定依据：扩展名标记合法且正文高度可打印或匹配已知文件魔数（强命中）"
+                .bright_black()
+        );
+    } else {
+        println!(
+            "{}",
+            "[!] 弱命中：正文部分可打印，仍可能误判（wbStego 加密帧无认证码，仅启发式）"
+                .bright_yellow()
+        );
+    }
+
+    if let Some(out_path) = &cli.wbstego_out {
+        std::fs::write(out_path, &hit.body)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节正文写入 {}",
+                hit.body.len(),
+                out_path.display()
+            )
+            .bright_black()
+        );
     }
     Ok(())
 }

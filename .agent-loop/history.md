@@ -404,3 +404,16 @@
 - **发现的缺陷与修复**: 云端复验发现错误口令 `bad` 可凭解出合法标记 `YIQ` 通过（3 字节校验假阳性率约 2.7%），已增加正文可打印比例告警，测试改为断言"不静默成功"
 - **边界**: even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只识别报错；2.x/3.x 的 BBS 密钥流（MLKBBSGenerator）依赖 Delphi 有符号整数溢出语义，风险高、样本少，暂不实现
 - **下一步行动**: 合并本分支到 main；评估发布 v0.3.0（main 已累计 wbstego/steghide-BMP/加固/Node24 及加密解密）
+
+### Iteration #22 - 发布 v0.3.0 与 wbStego 口令字典爆破（2026-11-29）
+- **发布 v0.3.0**:
+  - 版本号 `b2bee9f`（Cargo.toml 0.2.0→0.3.0）；标签 `v0.3.0` 附注推送触发 release.yml
+  - run `46219189714`：四平台构建 + 创建 GitHub 发布全部 success、`annotations=0`；Release 非 draft，8 个资产（4 二进制 + 4 sha256）
+  - 产物验证：Windows 下载后 `--version` = 0.3.0、`--wbstego-extract --wbstego-password 1` 正确解出 `SuperSecretMessage`；本地 SHA-256 `30e34d719f4ae283dbe5b476b4d69582ae69a4ddeeaf4f375f2eca4a46cb79c7` 与发布页 `.sha256` 逐字一致
+- **wbStego 口令字典爆破**（`agent/wbstego-crack`，`3623967`）:
+  - 新增 `--wbstego-crack --wordlist`：定位加密帧（非加密帧明确提示改用 `--wbstego-extract`）→ 逐候选 SHA-1 派生密钥解密 → 启发式判定
+  - 判定分层：密文前 3 字节必须是合法扩展名标记（排除约 97% 错误口令）→ 已知二进制扩展名（png/jpg/gif/bmp/zip/rar/pdf）匹配魔数为强命中 → 正文可打印比例 ≥0.95 强命中 / ≥0.5 弱命中（明确标注仍可能误判）→ 否则不命中
+  - 命中后可用 `--wbstego-out` 写出剥离扩展名的正文；未命中正常退出并报告尝试次数
+- **验证**: Windows 118 单测 + 15 steghide 集成 + 8 wbstego 集成全过；四算法样本字典爆破均命中口令 `1` 且正确跳过前 4 个干扰口令；未命中、无加密帧、写盘路径全部符合预期
+- **云端**: build-loop run `46219663825` 四平台 success、`annotations=0`；云端 Windows 产物复验 Rijndael 样本 3 候选命中 `1`（强命中）、Blowfish 字典未命中路径正确
+- **下一步行动**: 合并 `agent/wbstego-crack` 到 main；后续可选：2.x/3.x 遗留格式、GATE 隔离 VM 动态证据、发布 v0.3.1

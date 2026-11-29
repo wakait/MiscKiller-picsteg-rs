@@ -278,6 +278,160 @@ pub fn decrypt_payload(
     }
 }
 
+// ============================ 口令字典爆破 ============================
+
+/// 已知二进制扩展名对应的文件魔数（命中时作为强证据）。
+///
+/// wbStego 的扩展名标记取原文件名前 3 个字符（不足补 `/`），因此 `json`→`jso`、
+/// `jpeg`→`jpe` 等四字符扩展名不会出现在此表，交给可打印比例判定。
+fn known_magic(ext: &[u8; 3]) -> Option<&'static [u8]> {
+    match ext {
+        b"png" => Some(&[0x89, 0x50, 0x4E, 0x47]),
+        b"jpg" => Some(&[0xFF, 0xD8, 0xFF]),
+        b"gif" => Some(b"GIF8"),
+        b"bmp" => Some(b"BM"),
+        b"zip" => Some(b"PK\x03\x04"),
+        b"rar" => Some(b"Rar!"),
+        b"pdf" => Some(b"%PDF"),
+        _ => None,
+    }
+}
+
+/// 计算正文的可打印比例（图形字符与空白视为可打印）。
+fn printable_ratio(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 1.0;
+    }
+    let printable = data
+        .iter()
+        .filter(|&&b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .count();
+    (printable as f64) / (data.len() as f64)
+}
+
+/// 对解密结果做启发式判定，返回（扩展名标记，正文，是否强命中）。
+///
+/// 判据（wbStego 加密帧无认证码，只能启发式）：
+/// 1. 前 3 字节必须是合法扩展名标记，否则直接拒绝（排除约 97% 错误口令）；
+/// 2. 已知二进制扩展名且正文以对应魔数开头 → 强命中；
+/// 3. 正文可打印比例 ≥ 0.95 → 强命中；
+/// 4. 正文可打印比例 ≥ 0.5 → 弱命中（仍可能假阳性，调用方须提示）；
+/// 5. 否则不命中。
+fn evaluate_plaintext(plain: &[u8]) -> Option<([u8; 3], Vec<u8>, bool)> {
+    if plain.len() < 3 {
+        return None;
+    }
+    let ext = [plain[0], plain[1], plain[2]];
+    if !is_plaintext_ext(ext) {
+        return None;
+    }
+    let body = &plain[3..];
+    if let Some(magic) = known_magic(&ext)
+        && body.starts_with(magic)
+    {
+        return Some((ext, body.to_vec(), true));
+    }
+    let ratio = printable_ratio(body);
+    if ratio >= 0.95 {
+        Some((ext, body.to_vec(), true))
+    } else if ratio >= 0.5 {
+        Some((ext, body.to_vec(), false))
+    } else {
+        None
+    }
+}
+
+/// 爆破命中结果。
+#[derive(Debug, Clone)]
+pub struct WbStegoCrackHit {
+    /// 命中的口令
+    pub password: String,
+    /// 加密算法编号（1..=4）
+    pub algorithm: u8,
+    /// 解密后的扩展名标记
+    pub ext: [u8; 3],
+    /// 剥离扩展名后的正文
+    pub body: Vec<u8>,
+    /// 强命中：文件魔数匹配或正文高度可打印；弱命中仍有假阳性可能
+    pub strong: bool,
+    /// 命中前累计尝试的候选数
+    pub tried: u64,
+}
+
+/// 从提取流中定位加密帧，返回（算法编号，密文切片范围）。
+fn encrypted_frame(stream: &[u8]) -> anyhow::Result<(u8, &[u8])> {
+    let start = locate_frame(stream)
+        .ok_or_else(|| anyhow::anyhow!("未发现 wbStego 帧头，可能不是 wbStego 载体"))?;
+    let d = &stream[start..];
+    let size = read_size3(d).ok_or_else(|| anyhow::anyhow!("wbStego 长度字段不完整"))?;
+    anyhow::ensure!(
+        (3..1_000_000).contains(&size),
+        "wbStego 长度字段异常（{size}）"
+    );
+    let field = [d[3], d[4], d[5]];
+    anyhow::ensure!(
+        is_encrypted_marker(field),
+        "该 wbStego 帧未加密，无需字典爆破；可直接用 --wbstego-extract 提取"
+    );
+    anyhow::ensure!(field[2] == 1, "wbStego 加密头长度异常（{} 字节）", field[2]);
+    let algo = *d
+        .get(6)
+        .ok_or_else(|| anyhow::anyhow!("wbStego 加密头不完整"))?;
+    anyhow::ensure!(algo_name(algo).is_some(), "wbStego 未知加密算法编号 {algo}");
+    let body_end = (3 + size).min(d.len());
+    anyhow::ensure!(body_end >= 7, "wbStego 加密载荷长度异常");
+    Ok((algo, &d[7..body_end]))
+}
+
+/// 口令字典爆破：逐行尝试字典口令解密加密帧。
+///
+/// 返回首个通过 [`evaluate_plaintext`] 的候选；弱命中时由调用方明确提示
+/// “启发式结果”。字典耗尽返回 `Ok(None)`。
+pub fn crack(img: &Image, path: &Path, wordlist: &Path) -> anyhow::Result<Option<WbStegoCrackHit>> {
+    anyhow::ensure!(
+        matches!(img.format, ImgFormat::Bmp | ImgFormat::Png),
+        "wbStego 爆破仅支持 BMP/PNG 输入"
+    );
+    let stream = extract_stream(img, path)?;
+    let (algo, ciphertext) = encrypted_frame(&stream)?;
+    let name = algo_name(algo).unwrap_or("未知");
+    println!(
+        "[i] 检测到 wbStego 加密帧：算法={name}（id={algo}） 密文={} 字节",
+        ciphertext.len()
+    );
+
+    let file = std::fs::File::open(wordlist)
+        .map_err(|e| anyhow::anyhow!("无法打开字典 {:?}: {e}", wordlist))?;
+    let reader = std::io::BufReader::new(file);
+    let mut tried: u64 = 0;
+    for line in std::io::BufRead::lines(reader) {
+        let password = line?;
+        let password = password.trim_end_matches('\r');
+        if password.is_empty() {
+            continue;
+        }
+        tried += 1;
+        let Ok(plain) = decrypt_payload(algo, password, ciphertext) else {
+            continue;
+        };
+        if let Some((ext, body, strong)) = evaluate_plaintext(&plain) {
+            return Ok(Some(WbStegoCrackHit {
+                password: password.to_string(),
+                algorithm: algo,
+                ext,
+                body,
+                strong,
+                tried,
+            }));
+        }
+        if tried.is_multiple_of(5000) {
+            println!("[.] 已尝试 {tried} 个口令...");
+        }
+    }
+    println!("[-] 字典耗尽（{tried} 个口令），未命中");
+    Ok(None)
+}
+
 /// 判断 field 是否为 7-bit ASCII 扩展名/标记（无通配符），与 zsteg valid_ext? 一致。
 fn is_ascii_marker(field: [u8; 3]) -> bool {
     field
