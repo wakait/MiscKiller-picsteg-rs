@@ -457,3 +457,16 @@
   - `wt-legacycrack` / `agent/wbstego-legacy-crack`：新建 `src/wbstegolegacycrack.rs`，逐候选 `decrypt_legacy` + 扩展名标记/可打印比例启发式；`wbsteg_enc_pass_pass.bmp` 只断言不伪造命中
   - `wt-even` / `agent/wbstego-even`：新建 `src/wbstegoeven.rs`，攻坚 even 逆散布。新发现：官方 `DataFile.pas` 的 `Undistribute` 选择保留位置时**不读随机字节**，仅靠 `spacing=AvailSize/(size+5)-1` 与 error 浮点累加，历史"不收敛"或源于 AvailSize/起点/双层 PrependSize 偏差，值得重攻；允许失败但须确定性结论、严禁伪造
 - **状态**: 三个子代理后台运行中，待回收后独立验证（不采信自述）→ 集成分支统一接线 → precheck → build-loop 四平台 → 端到端 → 合 main
+
+#### Iteration #25 收口（2026-11-29，已完成）
+- **三代理交付与独立验证**（提交均只含新模块、远程哈希一致、worktree 已还原）:
+  - `agent/f5-crack` `18dcd70`：`src/f5crack.rs` 173 行，纯函数 `crack(raw, wordlist)`，吞错误口令的 Err、Ok 后做可打印复核；临时挂载后 145 单测全过，真实样本命中 `ctf123`（k=7/used=5493/37B/tried=6）
+  - `agent/wbstego-legacy-crack` `f7132ae`：`src/wbstegolegacycrack.rs` 445 行，扩展名标记 + 可打印比例 + **裸控制字节守卫**分级（≥0.95 强、≥0.5 弱）；150 单测全过，三个 mix 样本 tried=3 强命中；`wbsteg_enc_pass_pass.bmp` 因正文含 0x02/0x13/0x15 被守卫否决、不伪造
+  - `agent/wbstego-even` `e0c8374`：`src/wbstegoeven.rs` 298 行，**成功攻克** even 逆散布。根因修正：AvailSize=`像素区字节/8`（=LSB 流全长），且内层 3 字节 size 前缀不进 Bresenham 状态机（官方字面 Undistribute 把前缀也跳过才导致历史不收敛）。143 单测全过；另用**独立 Python 脚本**（`.local-logs/verify_even.py`，不依赖 Rust）对 4 个无加密 even 样本逐字节复现，确定性成立
+- **统一接线**（`agent/integration3`，基于 main `836398b`，三个 `--no-ff` 合并 `52d5b12`/`b4ebda0`/`0b9de56`）:
+  - `beb4bd7`：main.rs 新增 `--f5-crack` 与 `run_f5_crack`；`wbstego::crack` 前加帧类型分派——legacy control 帧走 `wbstegolegacycrack`、even 帧提示改用 extract；`parse_frame` even 分支改调 `wbstegoeven::undistribute`，并加 ASCII 扩展名标记守卫拦截**加密 even**（先 Crypt/mix 再散布，逆散布后 ext 为 0x40/0x80/0xC0/00FF 非 ASCII），避免输出乱码；移除已接线模块的 allow(dead_code)
+  - `a112ccb`：README 功能表、even/F5 章节、参数表、格式支持、原理简述同步
+- **precheck**: fmt、clippy `-D warnings`、**163 单测 + 15+8 集成全过**、dev-release 构建全绿；本地端到端覆盖 F5 爆破正负向、legacy 爆破、even 还原、加密 even 拦截、4.x/无加密回归
+- **云端**: build-loop run `46230378433` 四平台 success；云端 Windows 产物 6 组复验（F5 爆破、legacy 爆破、even×2、加密 even 拦截、Blowfish 回归）全部符合预期
+- **合入 main**: `2841e66`（`merge --no-ff agent/integration3`）
+- **下一步行动**: 推送 main 并 watch ci.yml；清理三个 worktree 与临时字典/探针；备选：加密 even（先解密再逆散布）、发布 v0.3.2
