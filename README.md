@@ -23,9 +23,9 @@
 | steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原候选口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
-| wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破 |
+| wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破、even 均匀散布帧逆散布 |
+| F5 载荷提取/爆破 | F5 | 复刻 Java 参考实现的洗牌置换、矩阵编码与 shrinkage，按口令确定性提取 JPEG 载荷，并支持口令字典爆破 |
 | Camouflage 隐藏文件还原 | Camouflage | 解析 PNG IEND 之后的附加数据，内置官方密钥流，还原隐藏文件、文件名、版本与口令 |
-| F5 载荷提取 | F5 | 复刻 Java 参考实现的洗牌置换、矩阵编码与 shrinkage，按口令确定性提取 JPEG 载荷 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
 | 压缩数据识别 | zsteg | 自动识别 zlib 压缩流并尝试解压 |
 | 专有格式识别 | zsteg | 识别 OpenStego、wbStego 等工具的特征头 |
@@ -205,7 +205,7 @@ wbStego 是一款 Delphi 编写的经典隐写工具，把任意文件藏进 BMP
 - **wbStego4 帧**：`[3 字节小端 size][3 字节字段][size-3 字节载荷]`。3 字节字段在无加密时是原始文件扩展名/标记（如 `txt`、`ABC`、`foo`，无扩展名时用 `/`/`\` 填充）；帧末另有 3 字节内层 size。
 - **PNG 差异**：wbStego4open 本身只写 BMP，PNG 样本是 BMP 转换产物。其调色板 BGR 通道（跳过 alpha）的 LSB 流与 BMP 蓝通道一致，呈反转帧布局，工具会自动识别并按行（6 字节块）还原载荷。
 - **加密帧（4.x 块加密）**：字段为 `00 FF 01`，紧随 1 字节算法编号（1=Blowfish、2=Twofish、3=CAST128、4=Rijndael）。密钥为 `SHA-1(口令)` 20 字节；CAST128 取前 16 字节，Twofish/Rijndael 右侧补零到 24 字节（分别为 192-bit Twofish 与 AES-192），Blowfish 直接使用 20 字节。官方二进制以 DCPCrypt 的 `DCP1COMPAT` 兼容模式编译，无显式 IV 时链值初值为 `E(0xFF^block)`；整块走标准 CBC，尾部不足一块时按 DCPCrypt 特有的 `E(CV)` 异或处理。加密前官方必先预置 3 字节扩展名，故解密结果前 3 字节即原始扩展名标记。
-- **even（均匀散布）帧**：对应官方「Distribute data evenly」选项，按浮点 Bresenham 间距插入随机字节。逆散布依赖 Delphi 浮点语义且对本仓库样本不收敛（zsteg 的 even 分支同样无法还原），工具识别后明确报错。
+- **even（均匀散布）帧**：对应官方「Distribute data evenly」选项，按 `spacing = avail/(inner+5)-1` 的浮点 Bresenham 间距在帧中插入随机字节。实证逆散布选择保留位置时**不读取随机填充内容**，只依赖 spacing/error 状态序列，且内层 3 字节长度前缀不参与状态机，因此**无加密 even 帧可确定性还原**（4 个真实样本逐字节验证）。加密 even（先 Crypt/mix 再散布）逆散布后扩展名标记为控制/加密字节而非 ASCII，工具识别后明确报错，不输出乱码。
 - **2.x/3.x control-byte / mix 遗留帧**：`[size3][control][ext3][body]`，`size` 含 control 字节（如 size=23=1+3+19）。control byte 的 bit7 为 Crypt（BBS 密钥流 XOR，复刻 `MLKBBSGenerator.pas` 的 32 位有符号回绕语义）、bit6 为 Mix（按口令做矩阵转置逆混合）、bit0 与口令奇偶校验联动决定 transmit（嵌入口令的剥离）。解密顺序严格对照 `TEncryptedDataFile.Decrypt`：Crypt → Unmix → ExtractPassword，需要 `--wbstego-password`。
 
 ```bash
@@ -223,6 +223,12 @@ misc_killer_picsteg_rs --wbstego-crack --wordlist 字典.txt --wbstego-out paylo
 
 # 2.x/3.x control-byte legacy 帧（Crypt / mix）：提供口令解密
 misc_killer_picsteg_rs --wbstego-extract --wbstego-password 1 --wbstego-out payload.bin 遗留.bmp
+
+# 2.x/3.x legacy 帧：不知道口令时用字典爆破（自动识别帧类型，与 4.x 共用 --wbstego-crack）
+misc_killer_picsteg_rs --wbstego-crack --wordlist 字典.txt --wbstego-out payload.bin 遗留.bmp
+
+# even 均匀散布帧（无加密）：直接 --wbstego-extract 即可确定性逆散布还原
+misc_killer_picsteg_rs --wbstego-extract 散布.bmp
 ```
 
 输出示例：
@@ -233,7 +239,7 @@ misc_killer_picsteg_rs --wbstego-extract --wbstego-password 1 --wbstego-out payl
 [i] 已将 19 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。even 均匀散布帧仍只做识别与中文报错。2.x/3.x legacy 帧的 mix 路径已用真实样本逐字节验证；Crypt 路径按官方 `MLKBBSGenerator` 的 32 位有符号语义复刻，但对更早版本生成的样本不保证兼容——例如仓库样本 `wbsteg_enc_pass_pass.bmp` 反推可知其密钥流尾部存在长程常量，任何 BBS 变体都不可能产生，故该样本并非由 4.3open 的 MLKBBS 生成；工具对它会照实给出帧结构与正文解析结果，但不伪造明文断言。
+> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。`--wbstego-crack` 会自动识别帧类型：4.x 块加密帧走算法解密，2.x/3.x control-byte legacy 帧走 BBS/mix 判定（裸控制字节守卫可排除 `wbsteg_enc_pass_pass.bmp` 这类伪弱命中）。无加密 even 均匀散布帧可经 `--wbstego-extract` 确定性逆散布还原；**加密 even（先加密再散布）暂不支持**，识别后明确报错。2.x/3.x legacy 帧的 mix 路径已用真实样本逐字节验证；Crypt 路径按官方 `MLKBBSGenerator` 的 32 位有符号语义复刻，但对更早版本生成的样本不保证兼容——例如仓库样本 `wbsteg_enc_pass_pass.bmp` 反推可知其密钥流尾部存在长程常量，任何 BBS 变体都不可能产生，故该样本并非由 4.3open 的 MLKBBS 生成；工具对它会照实给出帧结构与正文解析结果，但不伪造明文断言。
 
 ## Camouflage 隐藏文件还原
 
@@ -276,17 +282,20 @@ misc_killer_picsteg_rs --f5 隐写.jpg
 
 # 指定口令并写出载荷
 misc_killer_picsteg_rs --f5 --f5-password ctf123 --f5-out payload.bin 隐写.jpg
+
+# 不知道口令时用字典爆破（命中后可用 --f5-out 写出载荷）
+misc_killer_picsteg_rs --f5-crack --wordlist 字典.txt --f5-out payload.bin 隐写.jpg
 ```
 
-输出示例：
+输出示例（字典爆破）：
 
 ```text
-[+] F5 载荷：口令="ctf123" 矩阵参数 k=7 消费系数=5493 载荷 37 字节
-    明文预览: F5_SECRET_PAYLOAD_2026_CTF_FLAG_DATA
+[+] F5 候选口令：password="ctf123"（k=7，消费系数=5493，共尝试 5 个候选）
+    载荷 37 字节，明文预览: F5_SECRET_PAYLOAD_2026_CTF_FLAG_DATA
 [i] 已将 37 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：F5 提取是确定性的，但需要正确口令；口令错误时头部长度字段通常直接越界，工具会报"系数耗尽/长度异常"。本功能只做提取，不做口令爆破；若需先研判是否存在 DCT 域隐写，可配合 `--jpeg-stego` 盲检测。
+> **能力边界**：F5 提取是确定性的，但需要正确口令；口令错误时头部长度字段通常直接越界，工具会报"系数耗尽/长度异常"。`--f5-crack` 据此对字典逐候选尝试——错误口令的提取错误被吞掉继续，结构上通过头部强校验后再做一次可打印复核以防碰撞，全部失败则报告未命中（退出码 0）。该判定依赖文本类载荷的可打印性，纯二进制载荷的爆破可能漏报。若需先研判是否存在 DCT 域隐写，可配合 `--jpeg-stego` 盲检测。
 
 ## JPEG DCT 域隐写分析
 
@@ -390,15 +399,16 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--crack-out <路径>` | 明文输出路径（OpenStego 解密明文，或 steghide 提取的嵌入文件） |
 | `--jsteg` | 启用 JPEG JSteg（DCT 域 LSB）检测与载荷提取 |
 | `--jsteg-out <路径>` | 将 JSteg 提取的原始字节写入该路径 |
-| `--wbstego-extract` | 启用 wbStego 载荷提取（BMP/PNG；无加密帧直读，4.x 块加密与 2.x/3.x legacy 帧需配合 `--wbstego-password`） |
-| `--wbstego-crack` | 启用 wbStego4 加密帧口令字典爆破（配合 `--wordlist`，启发式判定并标注强弱命中） |
+| `--wbstego-extract` | 启用 wbStego 载荷提取（BMP/PNG；无加密帧直读，含 even 逆散布；4.x 块加密与 2.x/3.x legacy 帧需配合 `--wbstego-password`） |
+| `--wbstego-crack` | 启用 wbStego 口令字典爆破（配合 `--wordlist`；自动识别 4.x 块加密帧与 2.x/3.x legacy 帧，启发式判定并标注强弱命中） |
 | `--wbstego-password <口令>` | wbStego 解密口令（4.x：Blowfish/Twofish/CAST128/Rijndael；2.x/3.x：BBS 密钥流与 mix 混合） |
 | `--wbstego-out <路径>` | 将 wbStego 提取/爆破出的载荷正文写入该路径；缺省时打印到 stdout |
 | `--camouflage` | 启用 Camouflage 附加数据检测与隐藏文件还原（仅 PNG，无需口令） |
 | `--camouflage-out <路径>` | 将 Camouflage 还原出的隐藏文件写入该路径；缺省时打印到 stdout |
 | `--f5` | 启用 F5 JPEG 隐写确定性提取（矩阵编码 + shrinkage，仅 JPEG） |
+| `--f5-crack` | 启用 F5 口令字典爆破（配合 `--wordlist`，仅 JPEG；命中后可用 `--f5-out` 写出） |
 | `--f5-password <口令>` | F5 提取口令，缺省为参考实现默认值 `abc123` |
-| `--f5-out <路径>` | 将 F5 提取的载荷写入该路径；缺省时打印到 stdout |
+| `--f5-out <路径>` | 将 F5 提取/爆破出的载荷写入该路径；缺省时打印到 stdout |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
 | `--stego-out <路径>` | 将盲检测完整文本报告写入该路径 |
 | `--chi-square` | 启用 PNG/BMP 的 LSB 卡方（chi-square）统计攻击 |
@@ -408,8 +418,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 ## 支持的图片格式
 
 - **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻、Camouflage 隐藏文件还原，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
-- **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
-- **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、F5 确定性提取、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
+- **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego 载荷提取（含 4.x 块加密、2.x/3.x legacy 解密/爆破与 even 逆散布）
+- **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、F5 确定性提取与口令字典爆破、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
 
 ## 工作原理简述
 
@@ -423,6 +433,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **steghide BMP 通路差异**：24-bit BMP 不用 DCT 系数，而是直接解析原始像素。每个像素按 B,G,R 文件字节序读取并计算嵌入值 `(((r ^ g) & 1) << 1) | ((r ^ b) & 1)`（模数 4，每值携带 2 bit），每 2 个采样聚成一个嵌入符号（JPEG 为每 3 个采样、模数 2、每值 1 bit）；`numSamples = width × height`，逐像素无跳过，行按 4 字节对齐填充、自底向上排列。Selector、EmbData 状态机、AES/zlib/CRC 等后续链路与 JPEG 完全共用。
 - **JSteg 提取**：直接读取量化后的 DCT 系数，跳过 DC 与 `0/1/-1` 的 AC 系数，对其余系数取绝对值最低位，按分量、块、zigzag 顺序还原比特流并打包为字节。
 - **F5 提取**：按口令派生 Java SecureRandom 做 Fisher-Yates 洗牌，以 MCU 交错顺序遍历非零 AC 系数，跳过 DC 与 0 值；先用 32 比特头读出矩阵参数 k 与载荷长度并去除伪随机填充，再按每 `2^k-1` 个系数解出 k 比特，完成矩阵解码。
+- **F5 字典爆破**：逐候选口令复用 F5 提取；错误口令会使头部长度越界或 k 非法而报错，这些候选被跳过，结构通过后再做载荷可打印复核，命中即返回并记录尝试次数。
+- **even 逆散布**：读内层长度 `inner` 与载体容量 `avail`，算 `spacing=avail/(inner+5)-1`；内层 3 字节长度前缀原样保留，对其余字节用 `error` 浮点累加（`error<1` 保留并加 spacing，否则减 1 跳过填充），全程不依赖随机填充内容即可还原原始帧。
 - **Camouflage 还原**：从 PNG 尾部固定偏移读出附加数据起点与密文长度，用内置周期性密钥流做循环 XOR 还原隐藏文件；版本、口令、文件名三个文本字段按「先 0x20 截断、再密钥流前缀 XOR」还原。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 
