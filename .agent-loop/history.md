@@ -366,3 +366,11 @@
 - **基线差异（整合关键）**: `steghide-bmp` 基于**不含 Phase 2** 的旧 main，独立实现了一份 `steghidecrack.rs`（1148 行）；`hardening` 基于含 Phase 2 的分支并大改同一文件 + `main.rs`。二者合并必有冲突，整合顺序定为 node24 → wbstego → hardening → 最后 rebase steghide-bmp
 - **整合方式（用户决策）**: 在 `agent/integration` 集成分支上逐个合并并解冲突，全量 precheck + 四平台 CI 通过后交用户复核，不擅自 push main
 - **下一步行动**: 执行整合并在集成分支验证；worktree 在分支合并后 `git worktree remove` 清理
+
+### Iteration #19 - 符号链接原子替换复审整改与固定基线复核（2026-11-29）
+- **触发**: 对 `1a058c2` 的独立复审发现，其在 `rename` 前无条件 `remove_file` 末级符号链接；一旦后续替换失败，原输出链接会永久丢失，与 README 的原子替换承诺不符
+- **红绿证据**: 在隔离 worktree `wt-verify`（固定基线 `a3af20a`）用 `LD_PRELOAD` 强制 Linux `rename` 返回 `EACCES`。修复前输出链接被删（`rename_failed_output_symlink_preserved=no`、Exit 1、目标未改）；删除多余 `unlink` 后输出链接保留（`=yes`、Exit 1、目标哈希不变）。真正修复写穿的是 `output_path_without_following_symlink`，不是预先删链接
+- **验证**: Windows fmt/Clippy/debug/release 全过（98 单测 + 15 集成）；WSL Kali 全过（99 + 19）。E 盘写满后仅清理本次新建 worktree 的 debug 缓存，Linux 构建改到 WSL ext4，未删除既有证据。Windows release SHA-256 `0d8fd474ec0b6562b266d8753b9c56b59d499079d2d52a95ff7647f5081aafa6`；Linux release `8b623b3efbe73f029823243e7a9d5f9398dbd7438f61b289f55fa23c1a5c3c03`
+- **样本与边界**: smooth 样本 240B 与黄金文件 SHA-256 `6f3a63dac3f73330c2b8fb984d58dbd9101ffd4579d4a45342484418cf34b4e4` 一致；legacy 样本 41B 与 stegseek SHA-256 `f2c27a4af0cba22875b1dbde156d6c64522d20261ef27944f25e1e9a3c04d564` 一致。Windows 创建符号链接被权限拒绝，未提权，Windows 动态链接行为不作已实测声明。并发目录篡改 TOCTOU 仍超出既定威胁模型
+- **同步状态**: 最小整改已同步到 `agent/integration` 工作区；该分支另有并行 BMP 整合改动，本记录不将其冒充为已验证提交。完整 CI、推送/PR/发布均未执行
+- **GATE**: 维持 RECHECK；隔离 VM 首跑、快照/回滚、零外联 pcap 仍缺，禁止进入交付包
