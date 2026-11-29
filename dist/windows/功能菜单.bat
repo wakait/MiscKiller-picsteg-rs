@@ -39,6 +39,7 @@ echo  [15] F5 password dictionary crack
 echo  [16] steghide password dictionary crack
 echo  [17] steghide full extraction (known password)
 echo  [18] JPEG DCT-domain blind detection (F5/steghide heuristic)
+echo  [19] stegpy payload extract (PNG/BMP/JPEG, optional password)
 echo   [0] Exit
 echo ============================================================
 set /p choice=Enter option number and press Enter:
@@ -87,6 +88,7 @@ if "%choice%"=="15" goto f5_crack
 if "%choice%"=="16" goto steghide_crack
 if "%choice%"=="17" goto steghide_extract
 if "%choice%"=="18" "%EXE%" --jpeg-stego --stego-out "%OUT_DIR%\%BASE%_dct_report.txt" "%IMGPATH%"
+if "%choice%"=="19" goto stegpy_extract
 
 echo.
 echo [DONE] Output printed above; file outputs are saved in %OUT_DIR%.
@@ -156,6 +158,15 @@ if "%pwd%"=="" (
     goto menu
 )
 "%EXE%" --steghide-extract --steghide-password "%pwd%" --crack-out "%OUT_DIR%\%BASE%_steghide.bin" "%IMGPATH%"
+goto done
+
+:stegpy_extract
+set /p pwd=Enter stegpy password (press Enter for none):
+if "%pwd%"=="" (
+    "%EXE%" --stegpy --stegpy-out "%OUT_DIR%\%BASE%_stegpy.bin" "%IMGPATH%"
+) else (
+    "%EXE%" --stegpy --stegpy-password "%pwd%" --stegpy-out "%OUT_DIR%\%BASE%_stegpy.bin" "%IMGPATH%"
+)
 goto done
 
 :done
