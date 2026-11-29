@@ -1,0 +1,18 @@
+# 示例口令字典：每行一个口令，# 开头为注释（爆破时跳过空行）。
+# 实战请替换为你自己的字典（如 rockyou 子集），UTF-8 编码、每行一个口令。
+123456
+password
+12345678
+qwerty
+111111
+123123
+admin
+letmein
+abc123
+ctf123
+secret
+test
+root
+foobar
+pass
+1

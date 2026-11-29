@@ -1,0 +1,23 @@
+# Windows 批处理脚本必须为 CRLF，否则双击可能无法正确执行
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell 脚本统一 LF
+*.sh text eol=lf
+
+# 文本/源码统一由 git 规范化，工作区按平台检出
+*.rs text
+*.md text
+*.yml text eol=lf
+*.txt text
+
+# 二进制资产不做行尾转换
+*.exe binary
+*.bin binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.bmp binary
+*.7z binary
+*.zip binary
+*.sha256 text
