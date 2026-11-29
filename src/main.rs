@@ -140,11 +140,11 @@ struct Cli {
     #[arg(long = "crack", action = ArgAction::SetTrue)]
     crack: bool,
 
-    /// 启用 steghide JPEG 口令字典爆破（magic 快速校验 + 完整提取复核，输出候选口令，仅 JPEG）
+    /// 启用 steghide 口令字典爆破（magic 快速校验 + 完整提取复核，输出候选口令，支持 JPEG/24-bit BMP）
     #[arg(long = "steghide-crack", action = ArgAction::SetTrue)]
     steghide_crack: bool,
 
-    /// 用已知口令完整提取 steghide JPEG 嵌入文件（Selector+AES+zlib，还原明文）
+    /// 用已知口令完整提取 steghide 嵌入文件（Selector+AES+zlib，还原明文，支持 JPEG/24-bit BMP）
     #[arg(long = "steghide-extract", action = ArgAction::SetTrue)]
     steghide_extract: bool,
 
@@ -633,15 +633,6 @@ fn write_output_atomic_attempt(path: &Path, data: &[u8], temp: &Path) -> std::io
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        // 若输出路径本身是符号链接，先删除链接本身（remove_file 不跟随链接），
-        // 避免 rename 在部分文件系统上写穿到链接目标、破坏无关文件。
-        if path
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            std::fs::remove_file(path)?;
-        }
         replace_file(temp, path)
     })();
     if let Err(error) = result {
@@ -665,7 +656,7 @@ fn steghide_output_path(
     }
 }
 
-/// 执行 steghide JPEG 完整提取（已知口令，还原嵌入文件）
+/// 执行 steghide 完整提取（已知口令，还原嵌入文件；支持 JPEG / 24-bit BMP）
 fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
     let password = cli.steghide_password.as_ref().ok_or_else(|| {
         anyhow::anyhow!("--steghide-extract 模式必须提供 --steghide-password <口令>")
@@ -694,7 +685,8 @@ fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 执行 steghide JPEG 口令字典爆破（magic 快速校验 + 完整提取复核，仅还原候选口令）
+/// 执行 steghide 口令字典爆破（magic 快速校验 + 完整提取复核，仅还原候选口令；
+/// 支持 JPEG / 24-bit BMP）
 fn run_steghide_crack(cli: &Cli) -> anyhow::Result<()> {
     let wordlist = cli
         .wordlist

@@ -46,6 +46,14 @@ const LCG_C: u32 = 1;
 const TWO_POW_32: f64 = 4_294_967_296.0;
 /// JPEG 魔数 FF D8 FF。
 const JPEG_SIG: [u8; 3] = [0xFF, 0xD8, 0xFF];
+/// 24-bit BMP 魔数 "BM"。
+const BMP_SIG: [u8; 2] = *b"BM";
+/// BMP 通路每顶点采样数（BmpFile::SamplesPerVertex）。
+const BMP_SAMPLES_PER_VERTEX: usize = 2;
+/// BMP 通路嵌入值模数（BmpFile::EmbValueModulus）。
+const BMP_EMB_VALUE_MODULUS: u32 = 4;
+/// BMP 每个嵌入值携带的比特数 = log2(4)。
+const BMP_BITS_PER_EMB_VALUE: usize = 2;
 
 // ---- EmbData 头部字段常量（EmbData.h / EncryptionAlgorithm.h / EncryptionMode.h）----
 const ENC_ALGO_NONE: u32 = 0;
@@ -66,6 +74,33 @@ const ZIGZAG: [usize; 64] = [
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+/// 载体相关参数：采样聚合方式与嵌入值模数（CvrStgFile 的文件格式常量）。
+///
+/// JPEG 与 24-bit BMP 的采样规则不同，用此结构把载体差异从通用提取链路中隔离。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarrierParams {
+    /// 每个顶点（一个输出符号）消耗的采样数（getSamplesPerVertex）。
+    samples_per_vertex: usize,
+    /// 嵌入值模数（getEmbValueModulus）；JPEG=2，24-bit BMP=4。
+    emb_value_modulus: u32,
+    /// 每个嵌入值携带的比特数 = log2(modulus)；JPEG=1，BMP=2。
+    bits_per_emb_value: usize,
+}
+
+/// JPEG 载体参数（SamplesPerVertex=3、Modulus=2、每值 1 bit）。
+const JPEG_PARAMS: CarrierParams = CarrierParams {
+    samples_per_vertex: SAMPLES_PER_VERTEX,
+    emb_value_modulus: EMB_VALUE_MODULUS,
+    bits_per_emb_value: 1,
+};
+
+/// 24-bit BMP 载体参数（SamplesPerVertex=2、Modulus=4、每值 2 bit）。
+const BMP_PARAMS: CarrierParams = CarrierParams {
+    samples_per_vertex: BMP_SAMPLES_PER_VERTEX,
+    emb_value_modulus: BMP_EMB_VALUE_MODULUS,
+    bits_per_emb_value: BMP_BITS_PER_EMB_VALUE,
+};
 
 /// 口令爆破命中结果；完整明文由 [`extract_steghide`] 另行提取。
 #[derive(Debug, Clone)]
@@ -109,7 +144,15 @@ fn coef_to_embvalue(coef: i16) -> u8 {
     (coef.unsigned_abs() % 2) as u8
 }
 
-/// 遍历全部 DCT 系数构建 steghide 嵌入值数组。
+/// 单个 24-bit BMP 像素到 steghide 嵌入值的纯函数映射
+/// （BmpRGBSampleValue::calcEValue，Modulus 4 分支）。
+///
+/// `ev = ((((r ^ g) & 1) << 1) | ((r ^ b) & 1))`，取值恒在 0..4。
+fn rgb_to_embvalue(r: u8, g: u8, b: u8) -> u8 {
+    (((r ^ g) & 1) << 1) | ((r ^ b) & 1)
+}
+
+/// 遍历全部 DCT 系数构建 steghide 嵌入值数组（JPEG 通路）。
 ///
 /// 线性化顺序为 分量 → 块 → 块内 64 系数（含 block[0] 直流 DC），与 libjpeg-turbo-rs
 /// 的 `components[].blocks` 布局对应；**仅跳过值为 0 的系数**。返回数组长度即
@@ -118,7 +161,7 @@ fn coef_to_embvalue(coef: i16) -> u8 {
 /// 注意：libjpeg-turbo-rs 的块按 **zigzag 序**给出，而 steghide/libjpeg 处理的是
 /// **自然序（行优先）**块，故先用 [`ZIGZAG`] 把每个块映射回自然序，否则靠后系数的
 /// 奇偶性会错位（magic 仅查前 72 个采样时不易暴露，完整提取必然失败）。
-fn collect_embedded_values(jpeg: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn collect_jpeg_embedded(jpeg: &[u8]) -> anyhow::Result<Vec<u8>> {
     let coefficients =
         read_coefficients(jpeg).map_err(|e| anyhow::anyhow!("解析 JPEG DCT 系数失败：{e}"))?;
 
@@ -140,26 +183,106 @@ fn collect_embedded_values(jpeg: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(embedded)
 }
 
+/// 解析 24-bit 未压缩（BI_RGB）Windows BMP，返回 steghide 视角的嵌入值数组
+/// （BMP 通路），`numSamples = width * height`。
+///
+/// 直接读取原始文件字节并复刻 `BmpFile::readdata`/`calcIndex`/`getSampleValue`：
+/// - 仅支持 BITMAPINFOHEADER（biSize=40）、biCompression=0、biBitCount=24；
+/// - 像素区从 bfOffBits 开始，行按 4 字节对齐填充，行序自底向上；
+/// - 每个像素文件字节序为 B,G,R，calcIndex 去掉行填充后
+///   `index = row * width * 3 + column * 3`，getSampleValue 以 (R,G,B) 构造；
+/// - 每个像素都产生一个采样，**无任何跳过规则**（与 JPEG 跳过 0 系数不同）。
+fn collect_bmp_embedded(bmp: &[u8]) -> anyhow::Result<Vec<u8>> {
+    // BITMAPFILEHEADER：2 字节类型 + 12 字节其余字段
+    if bmp.len() < 26 || bmp[0..2] != BMP_SIG {
+        anyhow::bail!("不是合法 BMP 文件（缺少 BM 文件头）");
+    }
+    let off_bits = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
+    let header_size = u32::from_le_bytes([bmp[14], bmp[15], bmp[16], bmp[17]]);
+    if header_size != 40 {
+        anyhow::bail!(
+            "steghide BMP 通路仅支持 Windows BITMAPINFOHEADER（biSize=40），读到 {header_size}"
+        );
+    }
+    let width = i32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]);
+    let height_raw = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
+    let bit_count = u16::from_le_bytes([bmp[28], bmp[29]]);
+    let compression = u32::from_le_bytes([bmp[30], bmp[31], bmp[32], bmp[33]]);
+    if bit_count != 24 {
+        anyhow::bail!("steghide BMP 通路仅支持 24-bit RGB 位图，当前位深为 {bit_count}-bit");
+    }
+    if compression != 0 {
+        anyhow::bail!("steghide 仅支持未压缩 BI_RGB 位图，当前 compression={compression}");
+    }
+    if width <= 0 || height_raw == 0 {
+        anyhow::bail!("BMP 尺寸非法：width={width} height={height_raw}");
+    }
+    // 负 height 表示自顶向下行序；steghide 按 unsigned long 读取，常规 CTF 样本均为正。
+    if height_raw < 0 {
+        anyhow::bail!("暂不支持自顶向下（负 biHeight）的 BMP 位图");
+    }
+    let width = width as usize;
+    let height = height_raw as usize;
+
+    let line_length = width * 3; // calcLinelength：24-bit 下恒为 width*3，无字节内填充
+    let padding = (4 - (line_length % 4)) % 4;
+    let stride = line_length + padding;
+
+    let mut embedded = Vec::with_capacity(width * height);
+    for row in 0..height {
+        // readdata 按文件顺序读入 BitmapData（自底向上），calcIndex 的 row 即该顺序
+        let line_start = off_bits + row * stride;
+        for column in 0..width {
+            let idx = line_start + column * 3;
+            if idx + 2 >= bmp.len() {
+                anyhow::bail!("BMP 像素区不完整，文件可能已损坏");
+            }
+            let blue = bmp[idx];
+            let green = bmp[idx + 1];
+            let red = bmp[idx + 2];
+            embedded.push(rgb_to_embvalue(red, green, blue));
+        }
+    }
+    Ok(embedded)
+}
+
+/// 按文件魔数分派载体类型，返回（嵌入值数组，载体参数）。
+fn collect_carrier(raw: &[u8]) -> anyhow::Result<(Vec<u8>, CarrierParams)> {
+    if raw.len() >= JPEG_SIG.len() && raw[0..3] == JPEG_SIG {
+        Ok((collect_jpeg_embedded(raw)?, JPEG_PARAMS))
+    } else if raw.len() >= BMP_SIG.len() && raw[0..2] == BMP_SIG {
+        Ok((collect_bmp_embedded(raw)?, BMP_PARAMS))
+    } else {
+        anyhow::bail!(
+            "steghide 仅支持 JPEG（FF D8 FF）或 24-bit BMP（BM）输入，无法识别当前文件格式"
+        )
+    }
+}
+
 /// 用指定 seed 复现 steghide 采样路径并校验 24-bit magic（忠实移植 stegseek
-/// `Cracker::verifyMagic(UWORD32 seed)`）。载体过短或任一 magic bit 不符返回 false；
-/// 采样索引发生碰撞时按 stegseek 策略视为通过（罕见，交给严格提取复核）。
-fn verify_magic(seed: u32, embedded: &[u8]) -> bool {
+/// `Cracker::verifyMagic(UWORD32 seed)`，载体无关版）。
+///
+/// 每 `samples_per_vertex` 个采样聚成 1 个嵌入符号（模 `emb_value_modulus`），符号再
+/// 按 LSB-first 展开 `bits_per_emb_value` 个 bit 与 magic 逐位比对；载体过短或任一
+/// magic bit 不符返回 false；采样索引发生碰撞时按 stegseek 策略视为通过（罕见，交给
+/// 严格提取复核）。
+fn verify_magic(seed: u32, embedded: &[u8], params: CarrierParams) -> bool {
     let num_samples = embedded.len();
-    let embvalues_requested = N_BITS_MAGIC;
+    let embvalues_requested = N_BITS_MAGIC.div_ceil(params.bits_per_emb_value);
 
     // 载体太短，不足以容纳 magic 所需采样（stegseek 同样 return false）
-    if SAMPLES_PER_VERTEX * embvalues_requested >= num_samples {
+    if params.samples_per_vertex * embvalues_requested >= num_samples {
         return false;
     }
 
-    // rngBuf 实际只用到前 SAMPLES_PER_VERTEX * embvalues_requested（=72）项
-    let mut rng_buf: Vec<u32> = Vec::with_capacity(SAMPLES_PER_VERTEX * embvalues_requested);
+    // rngBuf 实际只用到前 samples_per_vertex * embvalues_requested 项
+    let mut rng_buf: Vec<u32> = Vec::with_capacity(params.samples_per_vertex * embvalues_requested);
     let mut state = seed;
     let mut sv_idx = 0usize;
 
     for i in 0..embvalues_requested {
         let mut ev: u32 = 0;
-        for _ in 0..SAMPLES_PER_VERTEX {
+        for _ in 0..params.samples_per_vertex {
             state = next_lcg(state);
             // 浮点归一化后截断为整数（C++ 浮点赋 UWORD32 即向零取整，值恒非负）
             let val_idx = sv_idx as u32
@@ -172,42 +295,48 @@ fn verify_magic(seed: u32, embedded: &[u8]) -> bool {
             }
             rng_buf.push(val_idx as u32);
 
-            ev = (ev + embedded[val_idx] as u32) % EMB_VALUE_MODULUS;
+            ev = (ev + embedded[val_idx] as u32) % params.emb_value_modulus;
             sv_idx += 1;
         }
 
-        // JPEG 下 bitsPerEmbValue=1，每轮只比对 1 bit；magic 按 bit0=LSB 在前，
-        // 故 bitsSeen 即外层迭代下标 i（stegseek: bitsSeen = i*bitsPerEmbValue + k）。
-        let current_bit = ev & 1;
-        let magic_bit = (MAGIC >> i) & 1;
-        if current_bit != magic_bit && i < 25 {
-            return false;
+        // 一个嵌入符号携带 bits_per_emb_value 个 bit，magic 按 bit0=LSB 在前
+        // （stegseek: bitsSeen = i*bitsPerEmbValue + k，并跳过 bit25 以上）。
+        for k in 0..params.bits_per_emb_value {
+            let current_bit = (ev >> k) & 1;
+            let bits_seen = i * params.bits_per_emb_value + k;
+            let magic_bit = (MAGIC >> bits_seen) & 1;
+            if current_bit != magic_bit && bits_seen < 25 {
+                return false;
+            }
         }
     }
     true
 }
 
 /// 对单个候选口令执行 magic 校验。
-fn try_passphrase(passphrase: &[u8], embedded: &[u8]) -> bool {
-    verify_magic(md5_seed(passphrase), embedded)
+fn try_passphrase(passphrase: &[u8], embedded: &[u8], params: CarrierParams) -> bool {
+    verify_magic(md5_seed(passphrase), embedded, params)
 }
 
 /// steghide 字典爆破入口：读取 JPEG、构建嵌入值数组、逐行尝试字典口令。
 ///
 /// magic 校验命中后必须通过提取复核；加密或带 CRC32 的载体可排除采样碰撞，
 /// 未加密且无 CRC32 的载体只能确认结构解析成功。
-pub fn crack_steghide(jpeg_path: &Path, wordlist: &Path) -> anyhow::Result<Option<SteghideHit>> {
+/// steghide 字典爆破入口：读取载体（JPEG / 24-bit BMP）、构建嵌入值数组、逐行
+/// 尝试字典口令。
+///
+/// magic 校验命中后必须通过提取复核；加密或带 CRC32 的载体可排除采样碰撞，
+/// 未加密且无 CRC32 的载体只能确认结构解析成功。
+pub fn crack_steghide(image_path: &Path, wordlist: &Path) -> anyhow::Result<Option<SteghideHit>> {
     let raw =
-        fs::read(jpeg_path).map_err(|e| anyhow::anyhow!("无法读取图片 {:?}: {e}", jpeg_path))?;
-    if raw.len() < JPEG_SIG.len() || raw[0..3] != JPEG_SIG {
-        anyhow::bail!("steghide magic 爆破仅支持 JPEG 输入（缺少 FF D8 FF 文件头）");
-    }
-
-    let embedded = collect_embedded_values(&raw)?;
+        fs::read(image_path).map_err(|e| anyhow::anyhow!("无法读取图片 {:?}: {e}", image_path))?;
+    let (embedded, params) = collect_carrier(&raw)?;
     println!(
-        "[i] 可用非零 DCT 系数（numSamples）= {}，magic 需采样 {} 个",
+        "[i] 载体采样数（numSamples）= {}，每顶点采样 {} 个、模数 {}，magic 需采样 {} 个",
         embedded.len(),
-        SAMPLES_PER_VERTEX * N_BITS_MAGIC
+        params.samples_per_vertex,
+        params.emb_value_modulus,
+        params.samples_per_vertex * N_BITS_MAGIC.div_ceil(params.bits_per_emb_value)
     );
 
     let file = fs::File::open(wordlist)
@@ -223,8 +352,8 @@ pub fn crack_steghide(jpeg_path: &Path, wordlist: &Path) -> anyhow::Result<Optio
         }
         tried += 1;
 
-        if try_passphrase(password.as_bytes(), &embedded) {
-            let Ok(extracted) = extract_steghide(jpeg_path, password) else {
+        if try_passphrase(password.as_bytes(), &embedded, params) {
+            let Ok(extracted) = extract_steghide(image_path, password) else {
                 continue;
             };
             if extracted.has_checksum && !extracted.checksum_ok {
@@ -467,21 +596,28 @@ fn mhash_crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// 用 Selector 从嵌入值数组复现完整 bit 流（每 3 个采样聚 1 bit），长度为 numSamples/3。
-fn extract_bitstream(embedded: &[u8], passphrase: &[u8]) -> Vec<u8> {
+/// 用 Selector 从嵌入值数组复现完整 bit 流（载体无关版）。
+///
+/// 每 `samples_per_vertex` 个采样聚成 1 个嵌入符号（模 `emb_value_modulus`），符号再
+/// 按 LSB-first 展开 `bits_per_emb_value` 个 bit 入流。JPEG 每顶点 1 bit、长度约
+/// numSamples/3；24-bit BMP 每顶点 2 bit、长度约 2*numSamples/2。
+fn extract_bitstream(embedded: &[u8], passphrase: &[u8], params: CarrierParams) -> Vec<u8> {
     let num_samples = embedded.len() as u32;
     let mut selector = Selector::new(num_samples, md5_seed(passphrase));
-    let max_vertices = embedded.len() / SAMPLES_PER_VERTEX;
-    let mut bits = Vec::with_capacity(max_vertices);
+    let max_vertices = embedded.len() / params.samples_per_vertex;
+    let mut bits = Vec::with_capacity(max_vertices * params.bits_per_emb_value);
     let mut sv_idx = 0usize;
     for _ in 0..max_vertices {
         let mut ev: u32 = 0;
-        for _ in 0..SAMPLES_PER_VERTEX {
+        for _ in 0..params.samples_per_vertex {
             let sample_pos = selector.get(sv_idx as u32) as usize;
-            ev = (ev + embedded[sample_pos] as u32) % EMB_VALUE_MODULUS;
+            ev = (ev + embedded[sample_pos] as u32) % params.emb_value_modulus;
             sv_idx += 1;
         }
-        bits.push((ev as u8) & 1);
+        // appendNAry：低 bit 在前依次入流
+        for k in 0..params.bits_per_emb_value {
+            bits.push(((ev >> k) & 1) as u8);
+        }
     }
     bits
 }
@@ -657,20 +793,16 @@ fn consume_format_version(bits: &[u8], start: usize) -> anyhow::Result<usize> {
     Ok(p + 1)
 }
 
-/// steghide 完整提取入口：给定 JPEG 与口令，还原嵌入文件（Phase 2）。
+/// steghide 完整提取入口：给定载体（JPEG / 24-bit BMP）与口令，还原嵌入文件。
 ///
-/// 流程：反 zigzag 构建非零系数嵌入值 → Selector 复现 bit 流 → 解析头部
+/// 流程：按魔数分派构建嵌入值数组 → Selector 复现 bit 流 → 解析头部
 /// （magic/version/encinfo/NPlainBits）→ 必要时 AES-256-CBC 解密 → 必要时 zlib 解压
 /// → 读 checksum/CRC/文件名/数据。
-pub fn extract_steghide(jpeg_path: &Path, passphrase: &str) -> anyhow::Result<SteghideExtract> {
+pub fn extract_steghide(image_path: &Path, passphrase: &str) -> anyhow::Result<SteghideExtract> {
     let raw =
-        fs::read(jpeg_path).map_err(|e| anyhow::anyhow!("无法读取图片 {:?}: {e}", jpeg_path))?;
-    if raw.len() < JPEG_SIG.len() || raw[0..3] != JPEG_SIG {
-        anyhow::bail!("steghide 提取仅支持 JPEG 输入（缺少 FF D8 FF 文件头）");
-    }
-
-    let embedded = collect_embedded_values(&raw)?;
-    let bits = extract_bitstream(&embedded, passphrase.as_bytes());
+        fs::read(image_path).map_err(|e| anyhow::anyhow!("无法读取图片 {:?}: {e}", image_path))?;
+    let (embedded, params) = collect_carrier(&raw)?;
+    let bits = extract_bitstream(&embedded, passphrase.as_bytes(), params);
     let stream_len = bits.len();
 
     // ---- 头部解析（位偏移）----
@@ -798,7 +930,7 @@ mod tests {
         let embedded: Vec<u8> = (0..4096u32).map(|i| (i % 3) as u8).collect();
         let mut rejected = 0;
         for seed in [1u32, 2, 42, 999, 123_456, 0xDEAD_BEEF] {
-            if !verify_magic(seed, &embedded) {
+            if !verify_magic(seed, &embedded, JPEG_PARAMS) {
                 rejected += 1;
             }
         }
@@ -832,20 +964,20 @@ mod tests {
         let seed = 0xCAFE_BABEu32;
         let embedded = build_embedded_for_seed(seed, 5000);
         assert!(
-            verify_magic(seed, &embedded),
+            verify_magic(seed, &embedded, JPEG_PARAMS),
             "正向构造的嵌入数组应使该 seed 通过 magic 校验"
         );
         // 另一无关 seed 不应通过
-        assert!(!verify_magic(seed ^ 0x0000_0001, &embedded));
+        assert!(!verify_magic(seed ^ 0x0000_0001, &embedded, JPEG_PARAMS));
     }
 
     #[test]
     fn verify_magic_guards_short_carrier() {
         // 采样需求 72，数组过短必须直接拒绝，不能越界
         let tiny = vec![1u8; 10];
-        assert!(!verify_magic(12345, &tiny));
+        assert!(!verify_magic(12345, &tiny, JPEG_PARAMS));
         let boundary = vec![0u8; SAMPLES_PER_VERTEX * N_BITS_MAGIC]; // 恰好 72，>= 仍拒绝
-        assert!(!verify_magic(12345, &boundary));
+        assert!(!verify_magic(12345, &boundary, JPEG_PARAMS));
     }
 
     #[test]
@@ -855,7 +987,7 @@ mod tests {
         let embedded = build_embedded_for_seed(777, num_samples);
         assert_eq!(embedded.len(), num_samples);
         // 能跑通 verify_magic 且不 panic 即证明索引全程合法
-        let _ = verify_magic(777, &embedded);
+        let _ = verify_magic(777, &embedded, JPEG_PARAMS);
     }
 
     // ---------------- Phase 2 纯函数测试 ----------------
@@ -1026,5 +1158,167 @@ mod tests {
         assert_eq!(sorted.to_vec(), (0..64usize).collect::<Vec<_>>());
         // 标准 JPEG zigzag 前几项
         assert_eq!(&ZIGZAG[..8], &[0, 1, 8, 16, 9, 2, 3, 10]);
+    }
+
+    // ---------------- BMP 载体通路测试 ----------------
+
+    #[test]
+    fn rgb_embvalue_matches_cpp_formula() {
+        // ev = (((r ^ g) & 1) << 1) | ((r ^ b) & 1)，枚举全部 LSB 组合（字节取 0/1）
+        for r in 0..2u8 {
+            for g in 0..2u8 {
+                for b in 0..2u8 {
+                    let expected = ((r ^ g) << 1) | (r ^ b);
+                    assert_eq!(rgb_to_embvalue(r, g, b), expected);
+                }
+            }
+        }
+        // 只看最低位：高位不影响结果
+        assert_eq!(rgb_to_embvalue(0b1010_1010, 0b0000_0001, 0b0101_0101), 3);
+        assert_eq!(rgb_to_embvalue(0b1010_1010, 0b0000_0001, 0b0101_0100), 2);
+        assert_eq!(rgb_to_embvalue(255, 255, 255), 0);
+        assert_eq!(rgb_to_embvalue(1, 0, 0), 0b11);
+    }
+
+    /// 测试辅助：手工拼一个最小合法 24-bit BMP（含行填充），像素字节由调用方给出。
+    fn make_bmp<const W: usize, const H: usize>(
+        width: usize,
+        height: usize,
+        bgr_rows_bottom_up: &[[(u8, u8, u8); W]; H],
+    ) -> Vec<u8> {
+        let line_length = width * 3;
+        let padding = (4 - (line_length % 4)) % 4;
+        let stride = line_length + padding;
+        let pixel_size = stride * height;
+        let off = 54;
+        let file_size = off + pixel_size;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&u32::to_le_bytes(file_size as u32));
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&u32::to_le_bytes(off as u32));
+        bmp.extend_from_slice(&u32::to_le_bytes(40));
+        bmp.extend_from_slice(&i32::to_le_bytes(width as i32));
+        bmp.extend_from_slice(&i32::to_le_bytes(height as i32));
+        bmp.extend_from_slice(&u16::to_le_bytes(1));
+        bmp.extend_from_slice(&u16::to_le_bytes(24));
+        bmp.extend_from_slice(&u32::to_le_bytes(0)); // BI_RGB
+        bmp.extend_from_slice(&u32::to_le_bytes(pixel_size as u32));
+        bmp.extend_from_slice(&i32::to_le_bytes(2835));
+        bmp.extend_from_slice(&i32::to_le_bytes(2835));
+        bmp.extend_from_slice(&[0; 8]);
+        assert_eq!(bmp.len(), off);
+        for row in bgr_rows_bottom_up {
+            assert_eq!(row.len(), width);
+            for &(b, g, r) in row {
+                bmp.extend_from_slice(&[b, g, r]);
+            }
+            bmp.extend(std::iter::repeat_n(0u8, padding));
+        }
+        bmp
+    }
+
+    #[test]
+    fn bmp_collect_uses_pixel_count_and_bgr_order() {
+        // 3 像素宽 => 行 9 字节 + 1 填充；2 行，自底向上
+        let bottom = [(0u8, 0u8, 1u8), (0, 0, 2), (3, 0, 0)]; // (B,G,R)
+        let top = [(0u8, 4u8, 0u8), (5, 5, 5), (6, 6, 0)];
+        let bmp = make_bmp(3, 2, &[bottom, top]);
+        let embedded = collect_bmp_embedded(&bmp).expect("合法 BMP 应解析成功");
+        // numSamples = width*height，每像素一个采样、无跳过
+        assert_eq!(embedded.len(), 6);
+        // 顺序与 calcIndex 一致：先底行再顶行，按列；值由 RGB LSB 公式计算
+        assert_eq!(embedded[0], rgb_to_embvalue(1, 0, 0));
+        assert_eq!(embedded[1], rgb_to_embvalue(2, 0, 0));
+        assert_eq!(embedded[2], rgb_to_embvalue(0, 0, 3));
+        assert_eq!(embedded[3], rgb_to_embvalue(0, 4, 0));
+        assert_eq!(embedded[4], rgb_to_embvalue(5, 5, 5));
+        assert_eq!(embedded[5], rgb_to_embvalue(0, 6, 6));
+    }
+
+    #[test]
+    fn bmp_rejects_unsupported_bitdepth_and_compression() {
+        let mut bmp = make_bmp(2, 2, &[[(0, 0, 0), (0, 0, 0)], [(0, 0, 0), (0, 0, 0)]]);
+        bmp[28] = 8; // biBitCount
+        assert!(collect_bmp_embedded(&bmp).is_err());
+        let mut bmp2 = make_bmp(2, 2, &[[(0, 0, 0), (0, 0, 0)], [(0, 0, 0), (0, 0, 0)]]);
+        bmp2[30] = 1; // biCompression = BI_RLE8
+        assert!(collect_bmp_embedded(&bmp2).is_err());
+        assert!(collect_bmp_embedded(b"not a bmp").is_err());
+    }
+
+    #[test]
+    fn collect_carrier_dispatches_by_magic() {
+        let bmp = make_bmp(2, 2, &[[(1, 2, 3), (4, 5, 6)], [(7, 8, 9), (10, 11, 12)]]);
+        let (embedded, params) = collect_carrier(&bmp).expect("BMP 分派成功");
+        assert_eq!(embedded.len(), 4);
+        assert_eq!(params, BMP_PARAMS);
+        assert!(collect_carrier(b"unknown file format").is_err());
+    }
+
+    /// 测试辅助：按指定载体参数正向构造使 `seed` 的 magic 校验通过的嵌入数组。
+    fn build_embedded_for_seed_params(
+        seed: u32,
+        num_samples: usize,
+        params: CarrierParams,
+    ) -> Vec<u8> {
+        let mut embedded = vec![0u8; num_samples];
+        let mut state = seed;
+        let mut sv_idx = 0usize;
+        let embvalues_requested = N_BITS_MAGIC.div_ceil(params.bits_per_emb_value);
+
+        for i in 0..embvalues_requested {
+            let mut path = Vec::new();
+            let mut ev: u32 = 0;
+            for _ in 0..params.samples_per_vertex {
+                state = next_lcg(state);
+                let val_idx = sv_idx as u32
+                    + ((state as f64 / TWO_POW_32) * (num_samples - sv_idx) as f64) as u32;
+                path.push(val_idx as usize);
+                ev = (ev + embedded[val_idx as usize] as u32) % params.emb_value_modulus;
+                sv_idx += 1;
+            }
+            // 计算该符号需要的目标 bit，反推应写入的嵌入值（简化：直接置最后一个采样）
+            for k in 0..params.bits_per_emb_value {
+                let magic_bit = (MAGIC >> (i * params.bits_per_emb_value + k)) & 1;
+                let cur = (ev >> k) & 1;
+                if cur != magic_bit {
+                    let last = *path.last().unwrap();
+                    embedded[last] ^= 1u8 << k;
+                    ev = (ev ^ (1u32 << k)) % params.emb_value_modulus;
+                }
+            }
+        }
+        embedded
+    }
+
+    #[test]
+    fn verify_magic_accepts_constructed_path_bmp() {
+        let seed = 0xBEEF_CAFEu32;
+        let embedded = build_embedded_for_seed_params(seed, 5000, BMP_PARAMS);
+        assert!(
+            verify_magic(seed, &embedded, BMP_PARAMS),
+            "正向构造的嵌入数组应使该 seed 通过 magic 校验（BMP modulus=4）"
+        );
+    }
+
+    #[test]
+    fn verify_magic_bmp_guards_short_carrier() {
+        // BMP：magic 需 12 符号 * 2 采样 = 24，恰好边界（>=）仍拒绝
+        let bmp_boundary = vec![0u8; BMP_PARAMS.samples_per_vertex * 12];
+        assert!(!verify_magic(12345, &bmp_boundary, BMP_PARAMS));
+        // 长度足够时不应 panic（是否通过取决于内容）
+        let bmp_ok_len = vec![1u8; 25];
+        let _ = verify_magic(12345, &bmp_ok_len, BMP_PARAMS);
+    }
+
+    #[test]
+    fn bmp_extract_bitstream_expands_two_bits_per_symbol() {
+        // 8 个 BMP 采样 => 4 个符号 => 8 个 bit；用小 Selector 验证不 panic 且长度正确
+        let embedded = vec![0u8, 1, 2, 3, 0, 1, 2, 3];
+        let bits = extract_bitstream(&embedded, b"pw", BMP_PARAMS);
+        assert_eq!(bits.len(), 8); // 8 采样 / 2 * 2 bit
+        let jpeg_bits = extract_bitstream(&embedded, b"pw", JPEG_PARAMS);
+        assert_eq!(jpeg_bits.len(), 2); // 8 采样 / 3 取整 = 2 符号 * 1 bit
     }
 }

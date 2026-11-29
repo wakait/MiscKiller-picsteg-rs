@@ -127,9 +127,9 @@ misc_killer_picsteg_rs --crack --wordlist 字典.txt 加密图片.png
 misc_killer_picsteg_rs --crack --wordlist 字典.txt --crack-out 明文.bin 加密图片.png
 ```
 
-### steghide JPEG 口令爆破与完整提取
+### steghide JPEG/BMP 口令爆破与完整提取
 
-针对用 `steghide embed` 嵌入的 JPEG（CTF 常见，可加密或未加密），工具提供两种能力：
+针对用 `steghide embed` 嵌入的 JPEG 或 24-bit BMP（CTF 常见，可加密或未加密），工具提供两种能力：
 
 **① 口令爆破（`--steghide-crack`）**：对标 stegseek 做 **magic 快速校验 + 严格提取复核**。用每个候选口令的 MD5 派生 PRNG seed，复现 steghide 在 DCT 系数上的采样路径，校验其中的 24-bit magic；命中后再执行 Selector、加密信息解析、解密（如有）、解压与可用校验和验证，避免 RNG 碰撞导致的假阳性。单候选通常只需 1 次 MD5 + 至多 72 次 LCG/查表，适合大字典。
 
@@ -162,7 +162,7 @@ misc_killer_picsteg_rs --steghide-extract --steghide-password ctf123 隐写.jpg 
 [i] 已写出嵌入文件： "明文.bin"
 ```
 
-> **能力边界**：两种模式均仅支持 **JPEG**。爆破模式只输出候选口令、不写出明文；magic 命中后会按载体条件自动复核：加密载体验证完整 AES 密钥，未加密但带 CRC32 的载体验证 CRC，二者可排除采样碰撞产生的 magic 假阳性；未加密且无 CRC32 的载体仅做结构解析，无法证明 seed 等价性或原口令唯一。未加密带 CRC 的载体只能确认 seed 等价候选；加密载体还会验证完整 AES 密钥。提取模式支持 steghide 默认的 rijndael-128（AES-256 密钥、128-bit 块）CBC 加密，以及可选的 zlib 压缩；CRC32 采用 mhash 变体（与 zlib CRC 不同，工具已对齐）。错误口令通常会在 magic 校验处快速失败；采样碰撞可能让错误口令通过 magic，因此必须经过后续完整提取复核，不能仅凭 magic 命中认定口令正确。CRC32 校验失败时拒绝写出并返回非零退出码。默认输出会拒绝嵌入文件名中的路径、设备名和控制字符，并通过同目录临时文件原子替换目标文件；临时文件碰撞会重试且不删除他人文件。无论默认输出还是显式 `--crack-out`，输出路径只要与输入文件相同（包括符号链接、硬链接等别名）都会拒绝写入。解压声明上限为 64 MiB。两者都不挂入 `--analyze`（依赖外部口令/字典，属主动操作）。
+> **能力边界**：两种模式支持 **JPEG** 与 **24-bit 未压缩 BMP（BI_RGB）** 两类载体，按文件魔数自动分派；BMP 通路要求 BITMAPINFOHEADER（biSize=40）、24-bit 位深，拒绝 8-bit 等其他位深与压缩位图及负 biHeight。爆破模式只输出候选口令、不写出明文；magic 命中后会按载体条件自动复核：加密载体验证完整 AES 密钥，未加密但带 CRC32 的载体验证 CRC，二者可排除采样碰撞产生的 magic 假阳性；未加密且无 CRC32 的载体仅做结构解析，无法证明 seed 等价性或原口令唯一。未加密带 CRC 的载体只能确认 seed 等价候选；加密载体还会验证完整 AES 密钥。提取模式支持 steghide 默认的 rijndael-128（AES-256 密钥、128-bit 块）CBC 加密，以及可选的 zlib 压缩；CRC32 采用 mhash 变体（与 zlib CRC 不同，工具已对齐）。错误口令通常会在 magic 校验处快速失败；采样碰撞可能让错误口令通过 magic，因此必须经过后续完整提取复核，不能仅凭 magic 命中认定口令正确。CRC32 校验失败时拒绝写出并返回非零退出码。默认输出会拒绝嵌入文件名中的路径、设备名和控制字符，并通过同目录临时文件原子替换目标文件；临时文件碰撞会重试且不删除他人文件。无论默认输出还是显式 `--crack-out`，输出路径只要与输入文件相同（包括符号链接、硬链接等别名）都会拒绝写入。解压声明上限为 64 MiB。两者都不挂入 `--analyze`（依赖外部口令/字典，属主动操作）。
 
 ## LSB 卡方（chi-square）统计攻击
 
@@ -317,8 +317,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--ihdr-max <N>` | 宽高爆破的候选上限，默认 65535 |
 | `--fix-ihdr-out <路径>` | 将修复后的 PNG 写入该路径 |
 | `--crack` | 启用 OpenStego 字典爆破 |
-| `--steghide-crack` | 启用 steghide JPEG 口令字典爆破（magic 快速校验 + 完整提取复核，输出候选口令，仅 JPEG） |
-| `--steghide-extract` | 用已知口令完整提取 steghide JPEG 嵌入文件（Selector+AES+zlib） |
+| `--steghide-crack` | 启用 steghide 口令字典爆破（magic 快速校验 + 完整提取复核，输出候选口令，支持 JPEG/24-bit BMP） |
+| `--steghide-extract` | 用已知口令完整提取 steghide 嵌入文件（Selector+AES+zlib，支持 JPEG/24-bit BMP） |
 | `--steghide-password <口令>` | steghide 完整提取所用口令（配合 `--steghide-extract`） |
 | `--wordlist <文件>` | 爆破所用字典文件（配合 `--crack` / `--steghide-crack`） |
 | `--crack-out <路径>` | 明文输出路径（OpenStego 解密明文，或 steghide 提取的嵌入文件） |
@@ -347,6 +347,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **字典爆破**：OpenStego 使用固定盐值与低迭代次数的 PBKDF2 派生密钥，再以 AES-CBC 加密。工具逐个尝试字典中的密码，通过填充合法性与解压结果判断是否命中。
 - **steghide 口令爆破**：对每个候选口令计算 MD5，把 16 字节摘要按 4 个小端 u32 异或折叠为 PRNG seed；再用 32 位 LCG（A=1367208549，C=1，模 2³²）复现 steghide 在非零 DCT 系数（含 DC，仅跳过零系数）上的采样路径，每 3 个采样聚成 1 bit，与嵌在系数里的 24-bit magic 逐位比对。magic 命中后再以完整提取通路复核，过滤采样碰撞造成的假阳性；未加密载体只依赖折叠 seed，有 CRC32 时输出会明确标注 seed 等价候选，无 CRC32 时只能标注结构解析候选，二者都不能声称原口令唯一。无需为每个候选单独写出明文。
 - **steghide 完整提取**：libjpeg-turbo-rs 输出的是 zigzag 序系数块，先按标准 zigzag 表映射回 steghide/libjpeg 使用的自然序，再构建非零系数嵌入值数组（`|系数| % 2`）。用口令 seed 经 Selector（LCG 驱动的增量置换，带碰撞处理）把采样位置还原为 bit 流，按 EmbData 状态机读出 magic/版本/加密信息/明文长度。加密样本的密钥为 `MD5(口令) ‖ MD5(口令‖MD5(口令))` 共 32 字节（AES-256），密文前置 16 字节随机 IV、mcrypt 零填充，CBC 解密后按标志位做 zlib 解压，再读 mhash 变体 CRC32（非反射，poly=0x04C11DB7，init/xorout=0xFFFFFFFF）、原始文件名与数据；提取结果已与官方 stegseek 逐字节对齐。
+- **steghide BMP 通路差异**：24-bit BMP 不用 DCT 系数，而是直接解析原始像素。每个像素按 B,G,R 文件字节序读取并计算嵌入值 `(((r ^ g) & 1) << 1) | ((r ^ b) & 1)`（模数 4，每值携带 2 bit），每 2 个采样聚成一个嵌入符号（JPEG 为每 3 个采样、模数 2、每值 1 bit）；`numSamples = width × height`，逐像素无跳过，行按 4 字节对齐填充、自底向上排列。Selector、EmbData 状态机、AES/zlib/CRC 等后续链路与 JPEG 完全共用。
 - **JSteg 提取**：直接读取量化后的 DCT 系数，跳过 DC 与 `0/1/-1` 的 AC 系数，对其余系数取绝对值最低位，按分量、块、zigzag 顺序还原比特流并打包为字节。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 
