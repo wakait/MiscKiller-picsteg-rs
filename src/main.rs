@@ -421,14 +421,21 @@ fn safe_embedded_filename(name: &str) -> anyhow::Result<&str> {
     Ok(name)
 }
 
+/// 把输入/输出路径统一锚定到当前工作目录后再规范化，确保相对路径与绝对路径
+/// 能在同一基准下比较；目标尚不存在（NotFound）时，规范化其父目录后拼回文件名。
 fn normalized_path(path: &Path) -> std::io::Result<PathBuf> {
-    match path.canonicalize() {
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    match anchored.canonicalize() {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let name = path.file_name().ok_or_else(|| {
+            let name = anchored.file_name().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "无效输出路径")
             })?;
-            let parent = path
+            let parent = anchored
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
@@ -510,14 +517,13 @@ fn same_file_identity(input: &Path, output: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn ensure_output_differs_from_input(input: &Path, output: &Path) -> anyhow::Result<()> {
+fn ensure_output_differs_from_input(input: &Path, output: &Path) -> anyhow::Result<PathBuf> {
     let input = normalized_path(input)?;
     let output = normalized_path(output)?;
-    if input == output || (output.exists() && same_file_identity(&input, &output).unwrap_or(false))
-    {
+    if input == output || (output.exists() && same_file_identity(&input, &output)?) {
         anyhow::bail!("输出路径与输入文件相同，拒绝覆盖输入：{:?}", output);
     }
-    Ok(())
+    Ok(output)
 }
 
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -627,7 +633,7 @@ fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
 
     let extracted = steghidecrack::extract_steghide(&cli.input, password)?;
     let out_path = steghide_output_path(&extracted, cli.crack_out.clone())?;
-    ensure_output_differs_from_input(&cli.input, &out_path)?;
+    let out_path = ensure_output_differs_from_input(&cli.input, &out_path)?;
 
     println!(
         "{} 原始文件名={:?} 大小={} 字节 压缩={} CRC32={}",

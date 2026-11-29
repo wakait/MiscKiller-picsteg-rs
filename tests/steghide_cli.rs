@@ -174,6 +174,33 @@ fn refuses_to_overwrite_input_with_default_embedded_filename() {
 }
 
 #[test]
+fn refuses_relative_input_aliasing_default_embedded_filename() {
+    // 回归：输入用相对路径（进程 CWD 即测试目录），默认输出名与输入同名时，
+    // 规范化后必须识别为同一文件并拒绝，而不能因相对/绝对基准不同而漏判。
+    let dir = TestDir::new();
+    let input = dir.path().join("known.txt");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&input, &original).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            // 相对路径：依赖 run() 已把 current_dir 设为测试目录
+            "known.txt",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[test]
 fn refuses_explicit_output_aliasing_input() {
     let dir = TestDir::new();
     let input = dir.path().join("carrier.jpg");
@@ -224,6 +251,97 @@ fn refuses_output_hard_link_to_input() {
     );
     assert_eq!(fs::read(input).unwrap(), original);
     assert_eq!(fs::read(output).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_output_symlink_to_input() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new();
+    let input = dir.path().join("carrier.jpg");
+    let output = dir.path().join("known.txt");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&input, &original).unwrap();
+    symlink(&input, &output).unwrap();
+    let result = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            input.to_str().unwrap(),
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_input_symlink_when_default_output_aliases_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new();
+    let target = dir.path().join("known.txt");
+    let input = dir.path().join("carrier.jpg");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&target, &original).unwrap();
+    symlink(&target, &input).unwrap();
+    let result = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            input.to_str().unwrap(),
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(target).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_parent_directory_symlink_alias() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new();
+    let real = dir.path().join("real");
+    let alias = dir.path().join("alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+    let input = real.join("known.txt");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&input, &original).unwrap();
+    let result = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            input.to_str().unwrap(),
+            "--crack-out",
+            alias.join("known.txt").to_str().unwrap(),
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
 }
 
 #[test]
