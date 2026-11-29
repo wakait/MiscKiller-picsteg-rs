@@ -248,3 +248,121 @@
   2. `gh release download --pattern` 需匹配完整资产名（`*windows*` 而非 `windows*`）
   3. tag 在 PR #15 合并前打出，故 v0.2.0 二进制内 anyhow 仍为 1.0.100（lock-only 补丁，无 CVE，无需重切 tag）
 - **下一步行动**: **P1 steghide 口令爆破（stegseek 对标）立项**——纯 Rust 复刻 steghide 提取通路（口令 SHA-1 派生 → Blowfish-CBC 头部解密校验 → mhash 型 PRNG 采样位置选择 → DCT 系数回读），难点在采样选择与嵌入算法的逐位一致性，验证以 `samples/steghide_embedded.jpg` 回环 + 与 stegseek 交叉比对，预估 2–3 个迭代。其余候选：wbStego 提取、Node.js 20→24 actions 升级
+
+### Iteration #14 - steghide 口令 magic 快速爆破 Phase 1（2026-11-29）
+- **Commit**: ead323f
+- **分支**: 从最新 main（c6e0e1a，v0.2.0）切出 `agent/steghide-crack`（不堆叠在未推送的 agent/png-audit 上）；切前 `git checkout -- .` 清掉纯 CRLF 噪音
+- **改动要点**:
+  - 新增 `src/steghidecrack.rs`（244 行，含 8 个单测）：stegseek 式 **magic 快速校验**字典爆破，只还原口令、不解密明文。纯函数拆分 `fold_digest`/`md5_seed`/`next_lcg`/`coef_to_embvalue`/`collect_embedded_values`/`verify_magic`/`try_passphrase` + IO 入口 `crack_steghide`
+  - Cargo.toml 新增 **`md5 = "0.8"`**（stainless-steel，零传递依赖、不碰 digest 框架，与现有 sha2/aes 的 digest 0.10 零冲突；禁用 RustCrypto md-5 0.11）；Cargo.lock 仅增 md5 0.8.1 一条
+  - main.rs：`mod steghidecrack`、CLI `--steghide-crack`（复用 `--wordlist`，本模式忽略 `--crack-out`）、`run_steghide_crack`、早返回链置于 `--crack` 之后；不挂 `--analyze`（爆破依赖外部字典属主动攻击）
+  - README：功能表/快速开始（含输出示例）/参数表/工作原理/FAQ，能力边界写明仅 JPEG、仅口令、24-bit 概率校验
+  - 计划留档 `.trae/documents/steghide口令爆破.md`
+- **CI 状态**: run 46164436511（build-loop）四平台全 success（windows-msvc/linux-musl/macos-x86_64/macos-aarch64），watch 退出码 0；仅 Node.js 20 弃用警告（用户已多次明确暂缓升级）
+- **本地运行结果**: precheck 退出码 0（fmt/clippy -D warnings/dev-release/74 测试全过，新增 8 个）；本地 dev-release 产物 E2E：①含 ctf123 字典命中 `password="ctf123"` Exit 0（numSamples=6744，第 4 个候选）；②不含正确口令字典 Exit 1；③PNG 输入中文 bail 拒绝 Exit 1；④干净负样本 steghide_smooth_base 零误报 Exit 1；⑤缺 --wordlist 报错 Exit 1。云端 Windows 产物 fetch_run 同样命中 ctf123、Exit 0、无 PANIC/ERROR，日志 `.local-logs/run_20261129_002250.log`
+- **交叉验证**: 同一字典 stegseek 0.6 `--crack` 同样命中 `ctf123` 并提取出 `STEGHIDE_SMOOTH_PAYLOAD_...`（Exit 0），miss 字典双方均报 "Could not find a valid passphrase"（Exit 1），结论逐字一致
+- **根因诊断 / 关键技术修正（推翻 #13 旧假设，务必以此为准）**:
+  1. **默认加密是 rijndael-128（AES-128）CBC，不是 Blowfish**（`steghide info` 实测）；但 magic 校验阶段完全不需要 AES
+  2. **magic 爆破的 PRNG seed 来自口令 MD5，不是 SHA-1**（stegseek Cracker.cc 实证）：MD5 16 字节按 **4 个小端 u32 异或折叠**成 seed
+  3. PRNG 是 32 位 LCG：`A=1367208549, C=1`，模 2³²（u32 wrapping）；采样索引 `valIdx = sv_idx + trunc((seed/2^32) * (numSamples-sv_idx))`
+  4. **采样数组只含非零 DCT 系数（含 block[0] 直流 DC，仅跳过值为 0）**，嵌入值 `|coef| % 2`；与 jsteg（跳 DC、跳 0/1/-1）规则不同，必须独立构建
+  5. 常量：Magic=`0x73688D`（24 bit，bit0=LSB 在前逐位比）、SamplesPerVertex=3、EmbValueModulus=2、CoeffPerBlock=64，共采样 24×3=72 个系数；RNG 碰撞沿用 stegseek "视为通过交严格提取复核" 策略
+- **环境备忘**:
+  1. clippy 1.100 拦截 `chunks_exact_to_as_chunks`：fold_digest 改 `digest.as_chunks::<4>().0`
+  2. md5 crate 的 `Digest(pub [u8;16])` 是公有元组结构体，直接 `.0` 取数组，无需 Deref 切片
+  3. loop_driver 的 fetch_run 调裸 `powershell.exe`，WSL PATH 不含 System32 时 127；前置 `export PATH=$PATH:/mnt/c/Windows/System32/WindowsPowerShell/v1.0` 即恢复 Start-Process 超时包装
+  4. PowerShell 内联含 `$()`/`${}`/管道的命令必被外层 PowerShell 截胡，复杂逻辑一律写 `.local-logs/*.sh`（先 `sed -i 's/\r$//'`）再 bash 执行
+- **能力红线（已写入代码注释与 README）**: 仅 JPEG、仅还原口令不产出明文；magic 为 24-bit 概率校验，理论假阳性约 2^-24，建议 `steghide info -p` 复核；命中依赖字典覆盖
+- **下一步行动**: Phase 1 目标达成、四平台云端验证通过。Phase 2（另立计划）：完整明文提取——Selector 图论匹配 + AES-128-CBC 解密 + zlib 解压 + EmbData 头部状态机。其余候选：wbStego 提取、Node.js 20→24 actions 升级
+
+### Iteration #15 - steghide 完整提取 Phase 2（Selector+AES-256-CBC+zlib）（2026-11-29）
+- **Commit**: 6745a00（分支 agent/steghide-crack，基于 #14 的 ead323f/b3f3ab8）
+- **改动要点**（steghidecrack.rs +532 行，新增 7 个单测，累计 81 测试全过）:
+  - 新增 `--steghide-extract --steghide-password <口令>`（`--crack-out` 指定输出，缺省用嵌入原始文件名），纯 Rust 完整还原嵌入文件；与 `--steghide-crack` 并列、均不挂 `--analyze`
+  - 新增 Selector 置换（移植 Selector.cc：LCG 驱动增量 Fisher–Yates + Y/Xreversed 碰撞处理，输出 `0..n` 排列）、EmbData 位读取状态机、AES-256-CBC、zlib、mhash CRC32、小端 BitReader/pack_bits_le
+  - 重构 `collect_embedded_values`：**反 zigzag 修正**（见根因 1），Phase 1/2 共用同一份自然序嵌入值数组
+- **CI 状态**: run 46197038825（build-loop）四平台全 success，watch 退出码 0；仅 Node.js 20 弃用警告（用户已多次明确暂缓）
+- **本地+云端回环（8 用例全过）**: ①加密+压缩 ctf123 样本提取 240 字节，与 stegseek `--crack` 黄金结果 `cmp` 逐字节一致、CRC32 通过；②新建 secret99 加密样本还原 KNOWN_PLAINTEXT...；③无加密无压缩样本还原 HELLO（文件名 secret.txt，CRC 通过）；④无加密有压缩样本还原 ZLIB_TEST_PAYLOAD...；⑤错误口令 magic 失败 Exit1；⑥PNG 输入中文 bail；⑦缺口令参数报错；⑧Phase 1 爆破回归仍命中 ctf123。云端 Windows 产物 fetch_run 同样逐字节一致、Exit0、无 PANIC/ERROR，日志 `.local-logs/run_20261129_063310.log`
+- **根因诊断（均经真实 libmhash/libmcrypt/libjpeg + stegseek 实证，非推测）**:
+  1. **zigzag 序陷阱（最关键）**：libjpeg-turbo-rs 的块按 **zigzag 序**输出，steghide/libjpeg 处理**自然序（行优先）**块；必须 `natural[ZIGZAG[k]]=block[k]` 映射回去。Phase 1 因 magic 仅查前 72 采样而"碰巧"通过，完整提取在靠后系数必错位（实测两种顺序 50+ 处奇偶差异）
+  2. **加密是 AES-256 不是 AES-128**：mcrypt rijndael-128 块 16 字节但 `key_size=32`；密钥来自 mhash KEYGEN_MCRYPT（id=0，无 salt，MD5）：`key = MD5(pw) ‖ MD5(pw ‖ MD5(pw))`（注意 pw 在前），Rust aes 0.8 `Aes256` 解密与真实 mcrypt 自测向量逐字节一致
+  3. **mhash 常量实证**：MHASH_MD5 的 id=1（非想当然的 2，2 实为 SHA1）；KEYGEN_MCRYPT id=0
+  4. **CBC 密文前置 16 字节随机 IV**，mcrypt **零填充非 PKCS7**；加密区在主位流中从非字节对齐的 bit65 开始，必须按位重打包，不能按字节向下取整
+  5. **CRC32 是 mhash 变体不是 zlib**：poly=0x04C11DB7、init/xorout=0xFFFFFFFF、不反射（CRC-32/BZIP2），实测 "HELLO"→0x73283245、"123456789"→0xFC891918，与 zlib CRC 完全不同
+  6. **压缩字段顺序**：compression flag → NUncompressedBits(32) → zlib 数据；checksum/CRC/filename/data 全部在**解压后**的明文里（早期在压缩前读 checksum 导致错位）
+  7. BitString 为**小端 LSB-first**位编码（首 bit 是首字节 LSB）
+- **环境/方法备忘**:
+  1. 无 mhash/mcrypt 头文件时 `apt-get download libmhash-dev libmcrypt-dev` + `dpkg-deb -x` 仅解包不安装，用 `-I/tmp/.../usr/include` 编译参照程序；运行库系统自带 libmhash.so.2/libmcrypt.so.4，`-l:libxxx.so.2` 直链
+  2. WSL 环境变量不传入 Windows exe（interop 隔离），原型对照一律走命令行位置参数而非 env var
+  3. clippy 1.100 新增拦截：collapsible_if（`if a && let Some(..)=..` 合并）、manual_div_ceil（`.div_ceil()`）、manual_is_multiple_of、needless_late_init（if 表达式直接赋值）
+  4. 调试期 8 个临时 example 原型已全部删除（examples/ 目录移除），研究用 C++/脚本均留在 gitignored 的 .local-logs/
+- **能力红线（已写入代码注释与 README）**: 仅 JPEG；仅支持默认 rijndael-128(AES-256 密钥)CBC + zlib；非该算法 id 给出明确中文报错；口令错误在 magic 处失败；Selector 仅覆盖 JPEG 采样通路（BMP/WAV 未实现）
+- **下一步行动**: steghide 口令爆破+完整提取双能力闭环且与 stegseek 逐字节对齐，留在 agent/steghide-crack 未合并 main。其余候选：wbStego 提取、Node.js 20→24 actions 升级、BMP/WAV 载体的 steghide 通路（需另建 SampleValue 适配）
+
+### Iteration #16 - steghide 提取安全加固与复审整改（2026-11-29）
+- **状态**: 分支 `agent/steghide-crack`，基于 #15 的 `2d03ff1`；本轮改动**未提交、未推送、未开 PR**，完整 `ci.yml` 尚未覆盖
+- **改动要点**:
+  - `main.rs` 默认输出前校验嵌入文件名：拒绝空名、`.`/`..`、路径分隔符、盘符、NUL/控制字符、尾点/尾空格；补齐 Windows 保留名 `CONIN$`/`CONOUT$` 与 `COM/LPT¹²³` 上标别名
+  - CRC32 失败在计算输出路径前直接拒绝，既有目标文件保持不变；同目录临时文件改为固定短名 `.steghide-<pid>.<counter>.tmp`，`create_new` 冲突时不再误删非本次创建的临时文件
+  - `steghidecrack.rs` 解密/解压后的明文改为按字节直接解析，移除约 8× bit 向量扩展；非字节对齐区间用 `pack_byte_range_le` 重打包；解压声明值上限 64 MiB，并用 `take(declared_bytes + 1)` 限制实际输出
+  - 新增真实 JPEG CLI 回归：AES/无加密 × zlib/无压缩四种组合、stegseek 黄金输出逐字节比对、错误口令、CRC 损坏、文件名穿越、非 JPEG、截断 JPEG、缺口令、字典爆破，共 8 个集成测试
+  - 新增 `tests/fixtures/steghide_crc_bad.jpg`（magic 有效、CRC 失败）与 `steghide_path_traversal.jpg`（嵌入名 `../sec.txt`）；素材来源与预期写入 `samples/README`
+- **独立复审**: 首轮 Ready to merge: Yes，3 个 Minor（Windows 设备名别名、CRC/穿越缺少真实 CLI 回归、临时文件冲突误删）已整改；最终 diff 复审发现 1 个 Important——`NUL .txt` 等 Win32 保留名可通过基名尾空格绕过，另有 1 个 Minor——Windows 非法字符延迟到写文件才失败。两项均以失败回归确认后修复：保留名判断先 `trim_end_matches(' ')`，并在写文件前拒绝 `< > " | ? *`；整改后复复审 **Ready to merge: Yes**，无剩余 Critical/Important。**后续 10 万词表基准又发现 1 个 Critical 假阳性，已修复，见下方基准复核追加记录**
+- **本地验证**:
+  - `cargo test`：**96 个单测 + 9 个集成测试全部通过**（含后续基准发现的碰撞/CRC 假阳性回归）
+  - `cargo clippy --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`cargo build --profile dev-release` 全部通过
+  - WSL 八项 E2E 全过：ctf123 样本 240 字节且与 stegseek `cmp` 一致；secret99/HELLO/59 字节压缩样本逐字还原；错误口令、PNG、缺口令均 Exit 1；字典仍命中 ctf123。日志 `.local-logs/e2e_phase2_review_fixes.log`
+  - dev-release 产物安全回归：CRC 损坏 Exit 1 且保留 `keep-me`；`../sec.txt` Exit 1 且父目录无输出、无临时文件残留。日志 `.local-logs/e2e_review_safety_fixes.log`
+- **GATE 准备**: `.local-logs/gate_vm_v020.sh` 已加固为校验官方 sidecar、记录快照 ID、逐命令记录退出码并断言四项黄金结论、统计非回环 IP 包、生成证据哈希；**脚本未执行，GATE 仍为 RECHECK**。2026-11-29 再补回环抓包正向控制、JSteg 全载荷 3676 字节/SHA-256 断言、ARP 失败判定与命令清单留证；自动检查通过仍明确要求人工快照/回滚证据，不直接提升 GATE
+- **静态网络复核**: v0.2.0 Windows exe（SHA-256 `32dfc747…33b4`）经自写 PE 解析器与 WSL GNU `objdump` 独立交叉检查，仅导入 `bcryptprimitives/kernel32/synch/ntdll`，无延迟导入或网络 DLL/API；证据在 `.local-logs/vm_gate/`，已登记备赛工具报告。静态结果不替代 VM 动态抓包
+- **VM 环境只读盘点**: VMware Workstation 可用，当前运行 VM 数为 0；已登记 3 台 VM，其中两台 Kali 有快照、Windows CTF 无快照。现有网卡为 NAT/桥接而非隔离网络，未启动、未回滚、未抓包；动态 GATE 证据仍待用户在隔离环境执行
+- **下一步行动**: 需在隔离 VM 内以 root 运行加固后的取证脚本并留存 pcap/快照证据，补入报告后才可裁决 GATE；本轮代码留在分支待提交/PR。其余候选：wbStego 提取、Node.js 20→24 actions 升级、BMP/WAV 载体的 steghide 通路
+- **基准复核追加（Critical 修复）**:
+  - 10 万词表同环境对照暴露假阳性：Rust 在第 56 个候选 `candidate000055` 误报，真实口令 `ctf123` 在第 100001 个；stegseek 正确命中 `ctf123`
+  - 根因：`candidate000055` 的 MD5 seed 为 `0x456fa909`，在第 12 次采样与第 2 次采样索引碰撞；stegseek 的 `verifyMagic` 按设计在碰撞时放行，但随后由严格提取器拒绝错误口令。Rust 版此前把 magic 放行直接当最终命中
+  - 修复：`--steghide-crack` 在 magic 命中后自动调用 `extract_steghide`，只有 Selector、头部、解密、解压与 CRC32 全部通过才返回口令；README/CLI 提示同步改为“完整提取复核”
+  - 回归：`tests/steghide_cli.rs` 字典改为 `wrong1 / wrong2 / candidate000055 / ctf123`，先确认失败，再修复为通过；另新增 `crack_rejects_crc_failure_candidate`，确认 CRC 损坏样本不会被爆破端接受。`cargo test` 96 单测 + 9 集成测试全绿，fmt/clippy/release 构建通过；2026-11-29 `cargo test --release` 复跑仍为 96 + 9 全绿
+  - 同环境性能（WSL Kali，单线程 stegseek 0.6，最终复跑）：Rust release `0.535s`，stegseek `0.146s`；Rust 约慢 3.7×，但正确跳过碰撞候选并命中 `ctf123`
+  - 提取交叉验证：Rust 与 stegseek 输出均为 41 字节，SHA-256 同为 `f2c27a4af0cba22875b1dbde156d6c64522d20261ef27944f25e1e9a3c04d564`，`cmp` 逐字节一致；日志与产物在 `.local-logs/steghide_bench/`
+  - GATE 仍为 RECHECK；隔离 VM 首跑、快照与零外联证据缺口不变
+- **未加密 seed 等价性修复（Important 语义缺陷）**:
+  - 复现：无加密载体的 Selector/magic 只依赖 MD5 折叠后的 32-bit seed；`seed-equivalent-081561` 与 `seed-equivalent-090127` 均折叠为 `0x5c24740c`，官方 steghide 对两者提取出同一明文并通过 CRC，因此完整提取无法证明原口令唯一
+  - 修复：`SteghideHit` 增加 `unencrypted`，`SteghideExtract` 增加 `encrypted`；CLI 将“口令命中”改为“候选口令”，未加密命中时明确提示“仅能确认 seed 等价候选，无法证明字典中的原始口令唯一”；README、模块文档与样本说明同步
+  - 新真实 JPEG 素材：`steghide_seed_collision.jpg`（SHA-256 `6642e4ecf8d82c5edfe7d4c955a4ef7d6e8076037a06bf019791dab4b4c6b9ff`）与 `steghide_seed_collision_nocrc.jpg`（SHA-256 `26893064e0d9ad7a5ba12daa18a9c1bcd61913a2246560fcc6affaebe2d8c4d0`）；后者同时验证无校验和载体仍可爆破与提取
+  - 回归：新增 `unencrypted_crack_reports_seed_equivalent_candidate` 与 `cracks_checksum_absent_unencrypted_carrier`；先确认前者在旧实现上失败，再修复通过
+- **最终本地验证（2026-11-29）**: `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo test --release` 全部退出 0；调试与 release 均为 **96 个单测 + 11 个集成测试全绿**
+- **10 万词表最终复核**: Windows release 产物命中第 100001 个候选 `ctf123`，Exit 0，耗时 `927ms`；对同一 `steghide_smooth.jpg` 重新用 stegseek 0.6 生成独立基线，Rust/stegseek 输出均为 240 字节，SHA-256 同为 `6f3a63dac3f73330c2b8fb984d58dbd9101ffd4579d4a45342484418cf34b4e4`，`cmp` 逐字节一致。旧 41 字节留档属于另一张 `steghide_embedded.jpg`，已排除为本次比较基线；证据在 `.local-logs/steghide_bench/*seedfix*`
+- **P1 产物静态网络复核**: 当前 Windows release（SHA-256 `2c38db5c94d5ea53c251b0c48f742b11146a6ad8c19d7fbfef358c00e00ccc76`）经自写 PE 解析器与 WSL GNU `objdump` 独立交叉检查，仅导入 `KERNEL32/bcryptprimitives/synch/ntdll`，无延迟导入、网络 DLL/API；URL 样式字符串仅 Adobe XMP 命名空间与 clap 帮助链接。证据：`.local-logs/vm_gate/static_network_audit_p1.json`、`objdump_imports_p1.txt`。该产物尚未发布，静态结果仍不替代隔离 VM 动态抓包
+- **复审整改收口（2026-11-29）**: 二次独立复审确认 4 项整改全部生效：拒绝非零 steghide 格式版本；未加密且无 CRC32 的命中只标注“结构解析候选”，不再声称 seed 等价；CRC 失败 CLI 回归新增 `steghide 提取成功`/`已写出嵌入文件` 成功标记否定断言；临时文件名加入纳秒熵并在 `create_new` 冲突时最多重试 16 次，保留碰撞文件。README 工作原理与 FAQ 的过宽表述已同步修正。最终只读复复审结论 **READY，无剩余 Critical/Important**
+- **最终跨平台验证（2026-11-29）**: Windows `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo test --release` 全部退出 0；debug/release 均为 **98 个单测 + 11 个集成测试全绿**。WSL Kali 在最终编辑后复跑 `cargo test` 同样退出 0，**98 + 11 全绿**。留档：`.local-logs/verification_final_windows.log`（SHA-256 `b67dd151d95adf70f60fed84865e7c7aca8caee8c5afd16e3b5e48c0be7c4453`）、`.local-logs/verification_final_wsl.log`（SHA-256 `05ba831a162856e6c5092cde5d104d5b9a021158f3531e2173e1eeaefcf71d96`）
+- **最终基准与静态复核（2026-11-29）**: Windows release 对 100001 个候选命中 `ctf123`，Exit 0、`814ms`；Rust 与同源 stegseek 0.6 输出均为 240 字节，SHA-256 同为 `6f3a63dac3f73330c2b8fb984d58dbd9101ffd4579d4a45342484418cf34b4e4`，`cmp` 为 0。产物 SHA-256 `12c4a571258b7477e825422e6c0d4c13c138bf67b6bd724a34d9237451997d66`，PE 自写解析与 GNU `objdump` 交叉审计无网络导入、无延迟导入；证据为 `.local-logs/steghide_bench/*reviewfix*` 与 `.local-logs/vm_gate/*reviewfix*`
+- **GATE 取证脚本审计（2026-11-29）**: 合成 pcap 回归确认旧过滤只统计非回环 IP + ARP，会漏计 LLDP 等非 IP 二层流量；先确认测试失败，再将 `NON_LOOPBACK_FILTER` 改为“排除双端均为回环的 IP/IPv6，其余全部计数”，回归正确命中帧 2/3/5/6。依赖检查改为逐项中文报错，修复 WSL 缺 `ping` 时静默 Exit 1 的问题；tshark 抓包与离线分析统一加 `-n`，避免名称解析干扰零外联证据。WSL Kali 使用 busybox ping 做端到端自测：sidecar、四项黄金结论、JSteg 3676 字节/SHA-256、回环正向控制、非回环 0 帧均通过；自测目录 `.local-logs/vm_gate/selftest_wsl_20261129c/` 已写 `NOT_GATE_EVIDENCE.txt`，不是隔离 VM 证据
+- **GATE 状态**: 仍为 RECHECK；P1 改动未提交、未推送、未开 PR，完整 `ci.yml` 与隔离 VM 动态证据尚未覆盖。供应链与静态审计通过不等于 GATE PASS，五线全过前不得进入交付包
+
+### Iteration #17 - steghide 输出别名防护与末级符号链接语义整改（2026-11-29）
+- **Commit**: `128d016`（默认/显式输出及硬链接别名拒绝）、`a60c029`（相对路径锚定工作目录与身份错误传播）、`24ff889`（Unix 符号链接回归）、`1a058c2`（末级符号链接 no-follow 写出整改）；四个提交均已推送到 `agent/steghide-hardening`
+- **改动要点**:
+  - 提取前规范化输入与输出并比较路径及文件身份；Windows 使用 `GetFileInformationByHandle` 的卷序列号 + 文件索引，Unix 使用 `dev`/`ino`，覆盖默认输出、显式 `--crack-out`、相对/绝对路径、硬链接
+  - 输出路径锚定当前工作目录，规范化父目录后用于实际写出，避免相对输入绕过；文件身份查询错误直接传播，不再静默放行
+  - 新增 Unix 输出链接到输入、输入链接到默认输出目标、父目录链接别名回归；复审发现规范化会跟随非输入输出链接并覆盖目标，先补失败回归确认，再改为不跟随末级链接、原子替换链接本身且保持目标不变
+  - `write_output_atomic_attempt` 在 rename 前用 `symlink_metadata` 判定末级符号链接并先 `remove_file` 删除链接本身（不跟随），杜绝写穿链接目标
+- **本轮云端闭环新发现并修复的两个真实缺陷（主会话独立验证）**:
+  1. **相对路径绕过（`a60c029`）**：默认输出为裸相对路径、输入为绝对路径时，`normalized_path` 未统一基准目录导致别名比较漏判，云端产物实测可覆盖同名输入。修复为相对路径先锚定 `current_dir()` 再规范化，新增 `refuses_relative_input_aliasing_default_embedded_filename` 回归
+  2. **末级符号链接写穿（`1a058c2`）**：CI linux job（run `46210314518`）实测 `replaces_non_input_output_symlink_without_overwriting_target` 失败，`fs::read(keep.txt)` 实际值为明文而非 `do not overwrite`，证明写入穿透符号链接。本地 WSL ext4/DrvFs 探针证明 `rename(2)` 原语本身不跟随，差异在写入路径；改为 rename 前先删末级链接后转绿
+- **独立复审**: 二次复复审无剩余 Critical/Important；确认规范化路径实际用于写出、身份错误已传播、相对/绝对路径与硬链接/符号链接别名均正确拒绝。残留 TOCTOU 需并发篡改输出目录或临时文件，超出既定威胁模型，如实保留记录
+- **本地验证**: Windows `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cargo build --profile dev-release` 全过（**98 单测 + 15 集成**，新增 cfg(unix) 用例在 Windows 条件编译跳过）；WSL Kali `cargo test` 全过（**99 单测 + 19 集成**，含新增 `atomic_write_replaces_symlink_without_touching_target`）。末级符号链接新回归在旧实现上确实因目标被覆盖而失败，整改后通过
+- **云端 CI 与端到端证据**: build-loop run `46211912403` 四平台（windows-msvc/linux-musl/macos-x86_64/macos-aarch64）全部 success、`annotations=0`。下载 Windows 与 Linux 云端产物复验：相对路径同名别名正确拒绝且输入哈希不变、正常提取明文 `KNOWN_PLAINTEXT_1234567890_END` 正确；Linux 产物在 ext4 上符号链接被替换为普通文件且目标 `keep.txt` 保持 `do not overwrite`、指向输入的链接被 Exit 1 拒绝且载体 5758 字节无损
+- **文档登记**: 备赛工具报告 3.1 增加输出别名防护追加块，3.2 第 10 行同步当前分支与缺口
+- **GATE 状态**: 仍为 RECHECK。代码已推送且四平台 CI 全绿，但尚未合入 main、未发布；隔离 VM 首跑、快照回滚与零外联 pcap 仍未取得。静态审计和本地/CI 测试不替代动态证据，不得据此提升 GATE
+- **下一步行动**: 进入多分支整合（见 Iteration #18）；隔离 VM 动态证据仍需用户在授权环境执行 `gate_vm_v020.sh` 后补入报告并重新裁决。未完成前禁止进入交付包
+
+### Iteration #18 - 多 agent 并行分支收口与整合（2026-11-29）
+- **背景**: 用户要求“多个 agent 同步推进”。从 main `c6e0e1a` 切三个 git worktree 物理隔离并行开发，文件级隔离（workflow / 新 `wbstego.rs` / `steghidecrack.rs`），各自推送独立触发 build-loop，无合并冲突面（`main.rs`/`README.md` 在不同分支物理隔离，整合时统一协调）
+- **四个并行分支（本地与远程均已同步）**:
+  - `agent/node24-upgrade` `9339b10`：actions 升 Node24（checkout v4→v7、upload-artifact v4→v7、download-artifact v4→v8、action-gh-release v2→v3，rust-cache 保持 v2）；run `46199251026` 四平台 success、`annotations=0`，Node20 弃用注解确认归零
+  - `agent/wbstego-extract` `222687f`：新增 `src/wbstego.rs`（wbStego4 BMP/PNG 无加密载荷提取，`--wbstego-extract`）；run `46207667187` 四平台 success、注解 0；云端产物 4 个无加密样本还原 `SuperSecretMessage`（19B 写盘逐字节正确），加密/even/mix 样本中文明确报错不支持
+  - `agent/steghide-bmp` `a3a2b49`：steghide BMP 载体爆破+提取（SamplesPerVertex=2、EmbValueModulus=4、独立 BMP 解析）；run `46200956490` 四平台 success、注解 0；云端产物加密/无加密 BMP 与官方 steghide 逐字节一致、错误口令 Exit 1、8-bit BMP 中文拒绝、JPEG 回归 240B CRC 通过
+  - `agent/steghide-hardening`：见 Iteration #17（基于含 Phase 2 的 `agent/steghide-crack`，是唯一带完整安全加固的分支）
+- **基线差异（整合关键）**: `steghide-bmp` 基于**不含 Phase 2** 的旧 main，独立实现了一份 `steghidecrack.rs`（1148 行）；`hardening` 基于含 Phase 2 的分支并大改同一文件 + `main.rs`。二者合并必有冲突，整合顺序定为 node24 → wbstego → hardening → 最后 rebase steghide-bmp
+- **整合方式（用户决策）**: 在 `agent/integration` 集成分支上逐个合并并解冲突，全量 precheck + 四平台 CI 通过后交用户复核，不擅自 push main
+- **下一步行动**: 执行整合并在集成分支验证；worktree 在分支合并后 `git worktree remove` 清理

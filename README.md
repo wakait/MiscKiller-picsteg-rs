@@ -20,6 +20,7 @@
 | 文件雕刻/分离 | foremost、binwalk | 内置 13 种文件签名，识别追加或嵌套的嵌入文件并可导出 |
 | PNG 宽高爆破 | stegsolve | 基于 IHDR 的 CRC32 还原被篡改的真实宽高，并可写回修复 |
 | 加密载荷爆破 | stegseek | 针对 OpenStego 载荷进行字典攻击（PBKDF2 + AES） |
+| steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原候选口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
 | wbStego4 载荷提取 | wbStego4open | 逆向官方 Delphi 编码，确定性提取 BMP/PNG 无加密 wbStego 帧 |
@@ -125,6 +126,43 @@ misc_killer_picsteg_rs --crack --wordlist 字典.txt 加密图片.png
 # 命中后将解密明文写入文件
 misc_killer_picsteg_rs --crack --wordlist 字典.txt --crack-out 明文.bin 加密图片.png
 ```
+
+### steghide JPEG 口令爆破与完整提取
+
+针对用 `steghide embed` 嵌入的 JPEG（CTF 常见，可加密或未加密），工具提供两种能力：
+
+**① 口令爆破（`--steghide-crack`）**：对标 stegseek 做 **magic 快速校验 + 严格提取复核**。用每个候选口令的 MD5 派生 PRNG seed，复现 steghide 在 DCT 系数上的采样路径，校验其中的 24-bit magic；命中后再执行 Selector、加密信息解析、解密（如有）、解压与可用校验和验证，避免 RNG 碰撞导致的假阳性。单候选通常只需 1 次 MD5 + 至多 72 次 LCG/查表，适合大字典。
+
+> **未加密载体的固有限制**：steghide 的 Selector 与 magic 只依赖 MD5 折叠后的 32-bit seed。不同口令若折叠成同一 seed，会还原同一明文；有 CRC32 时工具只能报告“seed 等价候选”，无法证明字典中的原始口令唯一。若载体既未加密又未提供 CRC32，则候选仅通过结构解析，连 seed 等价性也无法证明。加密载体还会用完整 MD5 派生 AES 密钥，不受 32-bit seed 等价关系影响。
+
+```bash
+misc_killer_picsteg_rs --steghide-crack --wordlist 字典.txt 隐写.jpg
+```
+
+输出示例（加密载体命中候选口令）：
+
+```text
+[i] 可用非零 DCT 系数（numSamples）= 51386，magic 需采样 72 个
+[+] 候选通过加密载荷完整提取复核！共尝试 100001 个密码
+[+] steghide 候选口令： password="ctf123"（共尝试 100001 个候选）
+[i] 已通过完整提取复核（Selector、加密信息、解压与可用校验和）；可用 --steghide-extract 再次写出明文。
+```
+
+**② 完整提取（`--steghide-extract`）**：拿到口令后，纯 Rust 复刻 steghide 的完整提取通路并还原嵌入文件——反 zigzag 重建自然序非零系数 → Selector 置换复现 bit 流 → 解析 EmbData 头部 → AES-256-CBC 解密（mcrypt 零填充，IV 前置于密文）→ zlib 解压 → mhash CRC32 校验 → 还原原始文件名与数据。
+
+```bash
+# 提取嵌入文件，默认按嵌入时的原始文件名写出，也可用 --crack-out 指定路径
+misc_killer_picsteg_rs --steghide-extract --steghide-password ctf123 隐写.jpg --crack-out 明文.bin
+```
+
+输出示例：
+
+```text
+[+] steghide 提取成功： 原始文件名="msg250.txt" 大小=240 字节 压缩=true CRC32=通过
+[i] 已写出嵌入文件： "明文.bin"
+```
+
+> **能力边界**：两种模式均仅支持 **JPEG**。爆破模式只输出候选口令、不写出明文；magic 命中后会按载体条件自动复核：加密载体验证完整 AES 密钥，未加密但带 CRC32 的载体验证 CRC，二者可排除采样碰撞产生的 magic 假阳性；未加密且无 CRC32 的载体仅做结构解析，无法证明 seed 等价性或原口令唯一。未加密带 CRC 的载体只能确认 seed 等价候选；加密载体还会验证完整 AES 密钥。提取模式支持 steghide 默认的 rijndael-128（AES-256 密钥、128-bit 块）CBC 加密，以及可选的 zlib 压缩；CRC32 采用 mhash 变体（与 zlib CRC 不同，工具已对齐）。错误口令通常会在 magic 校验处快速失败；采样碰撞可能让错误口令通过 magic，因此必须经过后续完整提取复核，不能仅凭 magic 命中认定口令正确。CRC32 校验失败时拒绝写出并返回非零退出码。默认输出会拒绝嵌入文件名中的路径、设备名和控制字符，并通过同目录临时文件原子替换目标文件；临时文件碰撞会重试且不删除他人文件。无论默认输出还是显式 `--crack-out`，输出路径只要与输入文件相同（包括符号链接、硬链接等别名）都会拒绝写入。解压声明上限为 64 MiB。两者都不挂入 `--analyze`（依赖外部口令/字典，属主动操作）。
 
 ## LSB 卡方（chi-square）统计攻击
 
@@ -279,8 +317,11 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--ihdr-max <N>` | 宽高爆破的候选上限，默认 65535 |
 | `--fix-ihdr-out <路径>` | 将修复后的 PNG 写入该路径 |
 | `--crack` | 启用 OpenStego 字典爆破 |
-| `--wordlist <文件>` | 爆破所用字典文件 |
-| `--crack-out <路径>` | 将解密得到的明文写入该路径 |
+| `--steghide-crack` | 启用 steghide JPEG 口令字典爆破（magic 快速校验 + 完整提取复核，输出候选口令，仅 JPEG） |
+| `--steghide-extract` | 用已知口令完整提取 steghide JPEG 嵌入文件（Selector+AES+zlib） |
+| `--steghide-password <口令>` | steghide 完整提取所用口令（配合 `--steghide-extract`） |
+| `--wordlist <文件>` | 爆破所用字典文件（配合 `--crack` / `--steghide-crack`） |
+| `--crack-out <路径>` | 明文输出路径（OpenStego 解密明文，或 steghide 提取的嵌入文件） |
 | `--jsteg` | 启用 JPEG JSteg（DCT 域 LSB）检测与载荷提取 |
 | `--jsteg-out <路径>` | 将 JSteg 提取的原始字节写入该路径 |
 | `--wbstego-extract` | 启用 wbStego4 载荷提取（仅 BMP/PNG，无加密帧） |
@@ -295,7 +336,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 
 - **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻，以及 wbStego4 无加密载荷提取
 - **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego4 无加密载荷提取
-- **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取，以及基于校准攻击的 F5/steghide 启发式盲检测
+- **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
 
 ## 工作原理简述
 
@@ -304,6 +345,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **宽高爆破**：PNG 的 IHDR 块自带 CRC32 校验。篡改宽高会使校验失配，工具遍历候选宽高并重算 CRC，找到与文件内校验值一致的组合即为真实尺寸。
 - **文件雕刻**：依据各类文件的固定起始魔数（及部分格式的结束标记）在原始字节中定位嵌入文件，不依赖文件扩展名。
 - **字典爆破**：OpenStego 使用固定盐值与低迭代次数的 PBKDF2 派生密钥，再以 AES-CBC 加密。工具逐个尝试字典中的密码，通过填充合法性与解压结果判断是否命中。
+- **steghide 口令爆破**：对每个候选口令计算 MD5，把 16 字节摘要按 4 个小端 u32 异或折叠为 PRNG seed；再用 32 位 LCG（A=1367208549，C=1，模 2³²）复现 steghide 在非零 DCT 系数（含 DC，仅跳过零系数）上的采样路径，每 3 个采样聚成 1 bit，与嵌在系数里的 24-bit magic 逐位比对。magic 命中后再以完整提取通路复核，过滤采样碰撞造成的假阳性；未加密载体只依赖折叠 seed，有 CRC32 时输出会明确标注 seed 等价候选，无 CRC32 时只能标注结构解析候选，二者都不能声称原口令唯一。无需为每个候选单独写出明文。
+- **steghide 完整提取**：libjpeg-turbo-rs 输出的是 zigzag 序系数块，先按标准 zigzag 表映射回 steghide/libjpeg 使用的自然序，再构建非零系数嵌入值数组（`|系数| % 2`）。用口令 seed 经 Selector（LCG 驱动的增量置换，带碰撞处理）把采样位置还原为 bit 流，按 EmbData 状态机读出 magic/版本/加密信息/明文长度。加密样本的密钥为 `MD5(口令) ‖ MD5(口令‖MD5(口令))` 共 32 字节（AES-256），密文前置 16 字节随机 IV、mcrypt 零填充，CBC 解密后按标志位做 zlib 解压，再读 mhash 变体 CRC32（非反射，poly=0x04C11DB7，init/xorout=0xFFFFFFFF）、原始文件名与数据；提取结果已与官方 stegseek 逐字节对齐。
 - **JSteg 提取**：直接读取量化后的 DCT 系数，跳过 DC 与 `0/1/-1` 的 AC 系数，对其余系数取绝对值最低位，按分量、块、zigzag 顺序还原比特流并打包为字节。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 
@@ -316,7 +359,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 答：工具会先做宽度、高度两条线性扫描，覆盖绝大多数“只改宽或只改高”的题目，速度很快；仅当两者同时被改时才进入二维遍历，可通过 `--ihdr-max` 限制上限来控制耗时。
 
 **问：字典爆破一定能成功吗？**
-答：不能。爆破成功率取决于字典是否包含正确密码。OpenStego 的密钥派生迭代次数很低，因此单条候选的验证开销很小，适合大字典快速尝试。
+答：不能。爆破成功率取决于字典是否包含正确密码。OpenStego 的密钥派生迭代次数很低，因此单条候选的验证开销很小，适合大字典快速尝试。steghide 爆破模式先用 MD5 + 轻量 PRNG 的 magic 校验快速判负，命中后再自动执行完整提取复核，避免 RNG 碰撞导致的假阳性；本版本也可用 `--steghide-extract --steghide-password <候选口令>` 直接还原嵌入文件，提取结果与 stegseek 逐字节交叉验证。未加密载体存在 32-bit seed 等价关系：有 CRC32 时只能确认 seed 等价候选；无 CRC32 时连 seed 等价性也无法证明，只能确认结构解析候选。两种情况都不能声称已唯一恢复原口令。
 
 **问：雕刻出的文件为什么有的延伸到了文件末尾？**
 答：像 RAR、7z、ELF 这类格式没有简单可靠的结束标记，工具会将其边界标记为当前数据末尾，属预期行为，可结合偏移与上下文进一步判断。
@@ -325,7 +368,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 答：不能。它是基于校准攻击的启发式统计评分，输出可疑度与算法倾向（F5/steghide/不确定），并非确定性结论，也不提取明文。F5 的零系数收缩特征较强、检出较可靠；而 steghide 用图论交换保持一阶直方图，在高纹理、低嵌入率场景下可能与干净图难以区分，出现假阴。请结合分值、各维散度与题目上下文综合研判，输出中也固定附带“非确定性结论，仅供研判”的提示。
 
 **问：会修改原始图片吗？**
-答：默认所有分析都是只读的。只有显式使用 `--fix-ihdr-out`、`--carve-out-dir`、`--crack-out` 等指定输出路径的参数时，才会写入新文件，不会改动原图。
+答：默认所有分析都是只读的。`--steghide-extract` 会按嵌入文件名写出明文，也可用 `--crack-out` 指定路径；`--fix-ihdr-out`、`--carve-out-dir` 等参数也会写文件。steghide 提取会拒绝与输入文件相同的输出路径（包括硬链接等别名），不会改动原图。
 
 ## 从源码开发
 
