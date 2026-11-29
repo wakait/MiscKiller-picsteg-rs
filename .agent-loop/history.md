@@ -485,3 +485,16 @@
 - **验证**: 180 单测全过（+bitplane 7 +pngaudit 10）、clippy 零告警、fmt 干净；端到端 9 组——png-audit 检出 camouflage.png 的 IEND 后 874B 追加、干净 PNG 无异常、非 PNG 拦截；bitplanes 导出 24 张（RGB×8）与指定 2 张、缺目录/JPEG 拦截、导出 PNG 尺寸与原图一致（450x600）；analyze 第 7 步正确
 - **云端**: main CI run `46231611009` 六 job success
 - **分支收敛**: 内容级确认 bitplane.rs/pngaudit.rs 与来源分支逐字节一致、steghide BMP 已在 main 后，删除本地 18 个 agent 分支 + 本地 `master`，删除远程 18 个 agent 分支；`gh api` 复核远程仅存 `main`，worktree 仅余主仓库，main 与 origin 同步
+
+### Iteration #27 - 发布 v0.3.2（2026-11-29，已完成）
+- **发布内容**（自 v0.3.1 `443128c` 起累计 5 项新能力，10 文件 +2142 行）:
+  - F5 口令字典爆破 `--f5-crack`（`src/f5crack.rs`）
+  - wbStego 2.x/3.x legacy 帧字典爆破（`src/wbstegolegacycrack.rs`，`--wbstego-crack` 自动分派）
+  - even 均匀散布帧逆散布（`src/wbstegoeven.rs`，无加密 even 确定性还原，加密 even 明确拦截）
+  - 位平面可视化 `--bitplanes/--bitplane-out/--bp-bits`（`src/bitplane.rs`）
+  - PNG 结构完整性审计 `--png-audit`（`src/pngaudit.rs`，并入 `--analyze` 第 7 步）
+- **版本变更**: `bf81022` Cargo.toml/Cargo.lock 0.3.1→0.3.2，附注标签 `v0.3.2`
+- **本地 precheck**: fmt、clippy `-D warnings`、**180 单测 + 15+8 集成全过**、dev-release 构建全绿，`--version`=0.3.2
+- **云端**: release run `46232719402` 四平台构建 + 创建发布全 success；8 资产（4 二进制 + 4 sha256），非 draft/prerelease
+- **核验**: Windows 产物本地 SHA256 `457c8679cb7718dbdb082e9313718d8aebea12763d5f7cc2b0d964f9625bf760` 与发布页 sidecar 逐字一致；`--version`=0.3.2；四项新能力冒烟（F5 爆破命中 ctf123、even 还原 txt+19B、png-audit、bitplanes 导出）全部正确
+- **下一步行动**: 备选加密 even（先解密再逆散布）、stegpy/OpenPuff 等新格式
