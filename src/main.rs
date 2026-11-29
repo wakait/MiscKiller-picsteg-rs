@@ -22,9 +22,12 @@ mod metadata;
 mod pngcrack;
 mod result;
 use result::DetectResult;
+mod camouflage;
+mod f5;
 mod steghidecrack;
 mod strings;
 mod wbstego;
+mod wbstego_legacy;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, ValueEnum)]
 enum BitOrder {
@@ -200,7 +203,7 @@ struct Cli {
     #[arg(long = "jsteg-out")]
     jsteg_out: Option<PathBuf>,
 
-    /// wbStego4 隐写载荷提取（BMP/PNG；加密帧需配合 --wbstego-password）
+    /// wbStego 隐写载荷提取（BMP/PNG；4.x 块加密与 2.x/3.x legacy 帧需配合 --wbstego-password）
     #[arg(long = "wbstego-extract", action = ArgAction::SetTrue)]
     wbstego_extract: bool,
 
@@ -208,13 +211,33 @@ struct Cli {
     #[arg(long = "wbstego-crack", action = ArgAction::SetTrue)]
     wbstego_crack: bool,
 
-    /// wbStego 加密载荷的解密口令（配合 --wbstego-extract；支持 Blowfish/Twofish/CAST128/Rijndael）
+    /// wbStego 解密口令（配合 --wbstego-extract；4.x 支持 Blowfish/Twofish/CAST128/Rijndael，2.x/3.x 支持 BBS 密钥流与 mix 混合）
     #[arg(long = "wbstego-password")]
     wbstego_password: Option<String>,
 
     /// 将 wbStego 提取的载荷写入该文件（配合 --wbstego-extract）
     #[arg(long = "wbstego-out")]
     wbstego_out: Option<PathBuf>,
+
+    /// Camouflage 隐写检测与隐藏文件还原（PNG IEND 后附加数据，内置密钥，无需口令）
+    #[arg(long = "camouflage", action = ArgAction::SetTrue)]
+    camouflage: bool,
+
+    /// 将 Camouflage 还原出的隐藏文件写入该路径（配合 --camouflage）
+    #[arg(long = "camouflage-out")]
+    camouflage_out: Option<PathBuf>,
+
+    /// F5 JPEG 隐写确定性提取（矩阵编码 + shrinkage，默认口令 abc123）
+    #[arg(long = "f5", action = ArgAction::SetTrue)]
+    f5: bool,
+
+    /// F5 提取口令（配合 --f5；缺省使用参考实现默认口令 abc123）
+    #[arg(long = "f5-password")]
+    f5_password: Option<String>,
+
+    /// 将 F5 提取的载荷写入该文件（配合 --f5）
+    #[arg(long = "f5-out")]
+    f5_out: Option<PathBuf>,
 
     /// JPEG DCT 域隐写盲检测（F5/steghide 启发式评分，仅 JPEG）
     #[arg(long = "jpeg-stego", action = ArgAction::SetTrue)]
@@ -296,6 +319,16 @@ fn main() -> anyhow::Result<()> {
     // wbStego4 加密帧口令字典爆破
     if cli.wbstego_crack {
         return run_wbstego_crack(&cli);
+    }
+
+    // Camouflage 附加数据检测与隐藏文件还原
+    if cli.camouflage {
+        return run_camouflage(&cli);
+    }
+
+    // F5 JPEG 隐写确定性提取
+    if cli.f5 {
+        return run_f5(&cli);
     }
 
     // JPEG DCT 域隐写盲检测（F5/steghide）
@@ -818,10 +851,10 @@ fn run_crack(cli: &Cli) -> anyhow::Result<()> {
     }
 }
 
-/// wbStego4 隐写载荷提取（BMP/PNG）。
+/// wbStego 隐写载荷提取（BMP/PNG）。
 ///
-/// 仅支持无加密、非 even（均匀散布）帧；加密与 even 样本返回明确中文错误，
-/// 避免输出不可靠的猜测性明文。
+/// 支持无加密帧、4.x 块加密帧与 2.x/3.x control-byte legacy 帧（后两者需口令）；
+/// even（均匀散布）帧返回明确中文错误，避免输出不可靠的猜测性明文。
 fn run_wbstego_extract(cli: &Cli) -> anyhow::Result<()> {
     let raw = std::fs::read(&cli.input)?;
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -939,6 +972,115 @@ fn run_wbstego_crack(cli: &Cli) -> anyhow::Result<()> {
             )
             .bright_black()
         );
+    }
+    Ok(())
+}
+
+/// Camouflage 附加数据检测与隐藏文件还原（PNG IEND 之后）。
+fn run_camouflage(cli: &Cli) -> anyhow::Result<()> {
+    let raw = std::fs::read(&cli.input)?;
+    if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        anyhow::bail!("--camouflage 仅支持 PNG 输入（缺少 PNG 魔数）");
+    }
+    if !camouflage::detect(&raw) {
+        anyhow::bail!("未发现 Camouflage 附加数据（IEND 尾部偏移/头部签名不匹配）");
+    }
+
+    let payload = camouflage::extract(&raw)?;
+    let pwd = match &payload.password {
+        Some(p) => format!("{p:?}"),
+        None => "（无）".to_string(),
+    };
+    println!(
+        "{}",
+        format!(
+            "[+] Camouflage 载荷：版本={} 口令={} 文件名={:?} 大小={} 字节",
+            payload.version,
+            pwd,
+            payload.filename,
+            payload.data.len()
+        )
+        .bright_green()
+    );
+    let preview = payload
+        .data
+        .iter()
+        .take(200)
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect::<String>();
+    println!("{}", format!("    明文预览: {preview}").bright_black());
+
+    if let Some(out_path) = &cli.camouflage_out {
+        std::fs::write(out_path, &payload.data)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节隐藏文件写入 {}",
+                payload.data.len(),
+                out_path.display()
+            )
+            .bright_black()
+        );
+    } else {
+        // 未指定输出文件时直接打印隐藏文件内容，便于管道处理
+        std::io::stdout().write_all(&payload.data)?;
+    }
+    Ok(())
+}
+
+/// F5 JPEG 隐写确定性提取（矩阵编码 + shrinkage）。
+fn run_f5(cli: &Cli) -> anyhow::Result<()> {
+    let raw = std::fs::read(&cli.input)?;
+    if raw.len() < 3 || !raw.starts_with(b"\xFF\xD8\xFF") {
+        anyhow::bail!("--f5 仅支持 JPEG 输入（缺少 FF D8 FF 魔数）");
+    }
+
+    let password = cli.f5_password.as_deref().unwrap_or("abc123");
+    let payload = f5::extract(&raw, Some(password))?;
+    println!(
+        "{}",
+        format!(
+            "[+] F5 载荷：口令={:?} 矩阵参数 k={} 消费系数={} 载荷 {} 字节",
+            password,
+            payload.k,
+            payload.used_coefficients,
+            payload.data.len()
+        )
+        .bright_green()
+    );
+    let preview = payload
+        .data
+        .iter()
+        .take(200)
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect::<String>();
+    println!("{}", format!("    明文预览: {preview}").bright_black());
+
+    if let Some(out_path) = &cli.f5_out {
+        std::fs::write(out_path, &payload.data)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节载荷写入 {}",
+                payload.data.len(),
+                out_path.display()
+            )
+            .bright_black()
+        );
+    } else {
+        std::io::stdout().write_all(&payload.data)?;
     }
     Ok(())
 }

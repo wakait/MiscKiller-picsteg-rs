@@ -23,7 +23,9 @@
 | steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原候选口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
-| wbStego4 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密与字典爆破 |
+| wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破 |
+| Camouflage 隐藏文件还原 | Camouflage | 解析 PNG IEND 之后的附加数据，内置官方密钥流，还原隐藏文件、文件名、版本与口令 |
+| F5 载荷提取 | F5 | 复刻 Java 参考实现的洗牌置换、矩阵编码与 shrinkage，按口令确定性提取 JPEG 载荷 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
 | 压缩数据识别 | zsteg | 自动识别 zlib 压缩流并尝试解压 |
 | 专有格式识别 | zsteg | 识别 OpenStego、wbStego 等工具的特征头 |
@@ -193,9 +195,9 @@ chi-square[A]: 通道恒定或有效配对不足，跳过
 
 > **能力边界**：卡方攻击仅对**顺序、LSB 位平面替换**敏感。对随机/非顺序散布、非 LSB 位（如藏在 bit3）、调色板索引 BMP、极低比例嵌入、以及 F5/steghide 等 JPEG DCT 域算法无效；自然高纹理图也可能偶现高 p，须与 LSB 提取、文件雕刻等结果交叉验证。该功能仅支持 PNG/BMP，JPEG 请使用 `--jpeg-stego`。
 
-## wbStego4 载荷提取（BMP/PNG）
+## wbStego 载荷提取（BMP/PNG）
 
-wbStego4 是一款 Delphi 编写的经典隐写工具，把任意文件藏进 BMP（以及由 BMP 转换的 PNG）像素字节的最低位。本工具对照 wbStego4.3open 官方源码（`BMPReplace.pas`/`DataFile.pas`/`EncryptedDataFile.pas` 与内置 DCPCrypt 库）逐字节还原其编码，提供确定性提取，支持无加密帧与 4.x 块加密帧（口令解密）。
+wbStego 是一款 Delphi 编写的经典隐写工具，把任意文件藏进 BMP（以及由 BMP 转换的 PNG）像素字节的最低位。本工具对照 wbStego4.3open 官方源码（`BMPReplace.pas`/`DataFile.pas`/`EncryptedDataFile.pas`、`MLKBBSGenerator.pas` 与内置 DCPCrypt 库）逐字节还原其编码，提供确定性提取，支持无加密帧、4.x 块加密帧，以及 2.x/3.x control-byte legacy 帧（Crypt/mix，口令解密）。
 
 ### 编码与帧格式
 
@@ -204,7 +206,7 @@ wbStego4 是一款 Delphi 编写的经典隐写工具，把任意文件藏进 BM
 - **PNG 差异**：wbStego4open 本身只写 BMP，PNG 样本是 BMP 转换产物。其调色板 BGR 通道（跳过 alpha）的 LSB 流与 BMP 蓝通道一致，呈反转帧布局，工具会自动识别并按行（6 字节块）还原载荷。
 - **加密帧（4.x 块加密）**：字段为 `00 FF 01`，紧随 1 字节算法编号（1=Blowfish、2=Twofish、3=CAST128、4=Rijndael）。密钥为 `SHA-1(口令)` 20 字节；CAST128 取前 16 字节，Twofish/Rijndael 右侧补零到 24 字节（分别为 192-bit Twofish 与 AES-192），Blowfish 直接使用 20 字节。官方二进制以 DCPCrypt 的 `DCP1COMPAT` 兼容模式编译，无显式 IV 时链值初值为 `E(0xFF^block)`；整块走标准 CBC，尾部不足一块时按 DCPCrypt 特有的 `E(CV)` 异或处理。加密前官方必先预置 3 字节扩展名，故解密结果前 3 字节即原始扩展名标记。
 - **even（均匀散布）帧**：对应官方「Distribute data evenly」选项，按浮点 Bresenham 间距插入随机字节。逆散布依赖 Delphi 浮点语义且对本仓库样本不收敛（zsteg 的 even 分支同样无法还原），工具识别后明确报错。
-- **2.x/3.x control-byte / mix 遗留帧**：字段首字节高两位置位（`0x40`/`0x80`），同样给出明确报错。
+- **2.x/3.x control-byte / mix 遗留帧**：`[size3][control][ext3][body]`，`size` 含 control 字节（如 size=23=1+3+19）。control byte 的 bit7 为 Crypt（BBS 密钥流 XOR，复刻 `MLKBBSGenerator.pas` 的 32 位有符号回绕语义）、bit6 为 Mix（按口令做矩阵转置逆混合）、bit0 与口令奇偶校验联动决定 transmit（嵌入口令的剥离）。解密顺序严格对照 `TEncryptedDataFile.Decrypt`：Crypt → Unmix → ExtractPassword，需要 `--wbstego-password`。
 
 ```bash
 # 无加密帧：终端打印帧信息、明文预览，并把原始载荷输出到 stdout
@@ -218,6 +220,9 @@ misc_killer_picsteg_rs --wbstego-extract --wbstego-password 口令 --wbstego-out
 
 # 4.x 块加密帧：不知道口令时用字典爆破
 misc_killer_picsteg_rs --wbstego-crack --wordlist 字典.txt --wbstego-out payload.bin 加密.bmp
+
+# 2.x/3.x control-byte legacy 帧（Crypt / mix）：提供口令解密
+misc_killer_picsteg_rs --wbstego-extract --wbstego-password 1 --wbstego-out payload.bin 遗留.bmp
 ```
 
 输出示例：
@@ -228,7 +233,60 @@ misc_killer_picsteg_rs --wbstego-crack --wordlist 字典.txt --wbstego-out paylo
 [i] 已将 19 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只做识别与中文报错。
+> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。even 均匀散布帧仍只做识别与中文报错。2.x/3.x legacy 帧的 mix 路径已用真实样本逐字节验证；Crypt 路径按官方 `MLKBBSGenerator` 的 32 位有符号语义复刻，但对更早版本生成的样本不保证兼容——例如仓库样本 `wbsteg_enc_pass_pass.bmp` 反推可知其密钥流尾部存在长程常量，任何 BBS 变体都不可能产生，故该样本并非由 4.3open 的 MLKBBS 生成；工具对它会照实给出帧结构与正文解析结果，但不伪造明文断言。
+
+## Camouflage 隐藏文件还原
+
+Camouflage 是一款把文件"伪装"进图片尾部的小工具：它在 PNG 的 `IEND` 块之后追加一段数据，其中保存隐藏文件的密文、原始文件名、版本与可选口令，并用一个固定的内置密钥流做循环 XOR。本工具无需口令即可解析结构并还原隐藏文件。
+
+- **附加数据定位**：文件尾部倒数第 281 字节起 4 字节小端给出附加数据起点 `start`，倒数第 285 字节起 4 字节小端给出隐藏文件密文长度。
+- **密文还原**：密文从附加数据偏移 30 开始，与内置密钥流按 `key[i % 周期]` 循环 XOR；密钥流严格以 1,000,004 字节为周期，仓库内置一个完整周期（`src/camouflage_key.bin`）。
+- **文本字段**：版本（定长 20）、口令（定长 255）、文件名（定长 255）分别位于附加数据的固定负偏移处；每个字段先按 `0x20` 截断，再对前缀从密钥流起点做 XOR，最后去掉末尾填充。
+- **头部签名**：兼容 `00 00 b8 ed cd 01` 及 `?? ?? d9 01`/`?? ?? c3 01` 变体。
+
+```bash
+# 检测并还原隐藏文件（终端打印版本、口令、文件名与正文预览）
+misc_killer_picsteg_rs --camouflage 伪装.png
+
+# 将还原出的隐藏文件写入指定路径
+misc_killer_picsteg_rs --camouflage --camouflage-out 隐藏文件.bin 伪装.png
+```
+
+输出示例：
+
+```text
+[+] Camouflage 载荷：版本=v1.2.1 口令=（无） 文件名="secret.txt" 大小=19 字节
+    明文预览: SuperSecretMessage
+[i] 已将 19 字节隐藏文件写入 隐藏文件.bin
+```
+
+> **能力边界**：Camouflage 的附加数据结构与密钥流均来自官方实现且为静态密钥，因此还原是确定性的；若 `IEND` 之后的数据被截断、重排或二次编辑，定位字段会失配，工具会明确提示"未发现 Camouflage 附加数据"。内置口令字段仅作展示，还原隐藏文件本身不依赖它。
+
+## F5 隐写提取（JPEG）
+
+F5 是 JPEG DCT 域的经典隐写算法：先按口令对量化 AC 系数做伪随机洗牌，再用矩阵编码每 `2^k-1` 个系数承载 `k` 比特，嵌入时把系数绝对值减 1（shrinkage），从而在保持一阶统计的同时对抗卡方攻击。本工具复刻 Java 参考实现（matthewgao/F5），提供确定性提取。
+
+- **系数遍历**：按 MCU 交错顺序（MCU 行 → 列 → 分量 → V×H 块）取系数，块内按 zigzag；跳过每块 DC 与值为 0 的系数。
+- **口令与置换**：以口令派生 Java `sun.security.provider.SecureRandom`（SHA-1 状态机）并做 Fisher-Yates 洗牌；未提供口令时沿用参考实现默认值 `abc123`。
+- **头部解码**：32 比特 LSB-first 读取长度字，`k=(len>>24)%32`、载荷长度为低 23 位，再用同一 PRNG 随后的 4 字节异或去掉伪随机填充；Java `byte` 的有符号语义已按 `i8` 复刻。
+
+```bash
+# 使用默认口令 abc123 提取
+misc_killer_picsteg_rs --f5 隐写.jpg
+
+# 指定口令并写出载荷
+misc_killer_picsteg_rs --f5 --f5-password ctf123 --f5-out payload.bin 隐写.jpg
+```
+
+输出示例：
+
+```text
+[+] F5 载荷：口令="ctf123" 矩阵参数 k=7 消费系数=5493 载荷 37 字节
+    明文预览: F5_SECRET_PAYLOAD_2026_CTF_FLAG_DATA
+[i] 已将 37 字节载荷写入 payload.bin
+```
+
+> **能力边界**：F5 提取是确定性的，但需要正确口令；口令错误时头部长度字段通常直接越界，工具会报"系数耗尽/长度异常"。本功能只做提取，不做口令爆破；若需先研判是否存在 DCT 域隐写，可配合 `--jpeg-stego` 盲检测。
 
 ## JPEG DCT 域隐写分析
 
@@ -332,10 +390,15 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--crack-out <路径>` | 明文输出路径（OpenStego 解密明文，或 steghide 提取的嵌入文件） |
 | `--jsteg` | 启用 JPEG JSteg（DCT 域 LSB）检测与载荷提取 |
 | `--jsteg-out <路径>` | 将 JSteg 提取的原始字节写入该路径 |
-| `--wbstego-extract` | 启用 wbStego4 载荷提取（BMP/PNG；无加密帧直读，加密帧需配合 `--wbstego-password`） |
+| `--wbstego-extract` | 启用 wbStego 载荷提取（BMP/PNG；无加密帧直读，4.x 块加密与 2.x/3.x legacy 帧需配合 `--wbstego-password`） |
 | `--wbstego-crack` | 启用 wbStego4 加密帧口令字典爆破（配合 `--wordlist`，启发式判定并标注强弱命中） |
-| `--wbstego-password <口令>` | wbStego 加密载荷解密口令（Blowfish/Twofish/CAST128/Rijndael） |
+| `--wbstego-password <口令>` | wbStego 解密口令（4.x：Blowfish/Twofish/CAST128/Rijndael；2.x/3.x：BBS 密钥流与 mix 混合） |
 | `--wbstego-out <路径>` | 将 wbStego 提取/爆破出的载荷正文写入该路径；缺省时打印到 stdout |
+| `--camouflage` | 启用 Camouflage 附加数据检测与隐藏文件还原（仅 PNG，无需口令） |
+| `--camouflage-out <路径>` | 将 Camouflage 还原出的隐藏文件写入该路径；缺省时打印到 stdout |
+| `--f5` | 启用 F5 JPEG 隐写确定性提取（矩阵编码 + shrinkage，仅 JPEG） |
+| `--f5-password <口令>` | F5 提取口令，缺省为参考实现默认值 `abc123` |
+| `--f5-out <路径>` | 将 F5 提取的载荷写入该路径；缺省时打印到 stdout |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
 | `--stego-out <路径>` | 将盲检测完整文本报告写入该路径 |
 | `--chi-square` | 启用 PNG/BMP 的 LSB 卡方（chi-square）统计攻击 |
@@ -344,9 +407,9 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 
 ## 支持的图片格式
 
-- **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻，以及 wbStego4 载荷提取（含 4.x 块加密解密）
-- **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego4 载荷提取（含 4.x 块加密解密）
-- **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
+- **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻、Camouflage 隐藏文件还原，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
+- **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
+- **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、F5 确定性提取、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
 
 ## 工作原理简述
 
@@ -359,6 +422,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **steghide 完整提取**：libjpeg-turbo-rs 输出的是 zigzag 序系数块，先按标准 zigzag 表映射回 steghide/libjpeg 使用的自然序，再构建非零系数嵌入值数组（`|系数| % 2`）。用口令 seed 经 Selector（LCG 驱动的增量置换，带碰撞处理）把采样位置还原为 bit 流，按 EmbData 状态机读出 magic/版本/加密信息/明文长度。加密样本的密钥为 `MD5(口令) ‖ MD5(口令‖MD5(口令))` 共 32 字节（AES-256），密文前置 16 字节随机 IV、mcrypt 零填充，CBC 解密后按标志位做 zlib 解压，再读 mhash 变体 CRC32（非反射，poly=0x04C11DB7，init/xorout=0xFFFFFFFF）、原始文件名与数据；提取结果已与官方 stegseek 逐字节对齐。
 - **steghide BMP 通路差异**：24-bit BMP 不用 DCT 系数，而是直接解析原始像素。每个像素按 B,G,R 文件字节序读取并计算嵌入值 `(((r ^ g) & 1) << 1) | ((r ^ b) & 1)`（模数 4，每值携带 2 bit），每 2 个采样聚成一个嵌入符号（JPEG 为每 3 个采样、模数 2、每值 1 bit）；`numSamples = width × height`，逐像素无跳过，行按 4 字节对齐填充、自底向上排列。Selector、EmbData 状态机、AES/zlib/CRC 等后续链路与 JPEG 完全共用。
 - **JSteg 提取**：直接读取量化后的 DCT 系数，跳过 DC 与 `0/1/-1` 的 AC 系数，对其余系数取绝对值最低位，按分量、块、zigzag 顺序还原比特流并打包为字节。
+- **F5 提取**：按口令派生 Java SecureRandom 做 Fisher-Yates 洗牌，以 MCU 交错顺序遍历非零 AC 系数，跳过 DC 与 0 值；先用 32 比特头读出矩阵参数 k 与载荷长度并去除伪随机填充，再按每 `2^k-1` 个系数解出 k 比特，完成矩阵解码。
+- **Camouflage 还原**：从 PNG 尾部固定偏移读出附加数据起点与密文长度，用内置周期性密钥流做循环 XOR 还原隐藏文件；版本、口令、文件名三个文本字段按「先 0x20 截断、再密钥流前缀 XOR」还原。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 
 ## 常见问题（FAQ）
