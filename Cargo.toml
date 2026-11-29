@@ -7,7 +7,9 @@ description = "CTF picture steganography all-in-one toolkit (LSB, crack, carve, 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1.0"
-image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "webp"] }
+# stegpy GIF 通路的载体是调色板索引而非 RGB，image crate 解 GIF 会丢索引，故单独用 gif
+gif = "0.13"
 flate2 = { version = "1.0", features = ["zlib"] }
 colored = "2.1"
 # OpenStego 字典爆破：PBKDF2-HMAC-SHA256 + AES-CBC（simple 特性提供 pbkdf2_hmac）

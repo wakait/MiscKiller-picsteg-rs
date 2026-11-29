@@ -249,7 +249,7 @@ struct Cli {
     #[arg(long = "f5-crack", action = ArgAction::SetTrue)]
     f5_crack: bool,
 
-    /// stegpy 图像隐写提取（PNG/BMP，自动识别 1/2/4 位承载）
+    /// stegpy 图像/音频隐写提取（PNG/BMP/JPEG/GIF/WebP/WAV，自动识别 1/2/4 位承载）
     #[arg(long = "stegpy", action = ArgAction::SetTrue)]
     stegpy: bool,
 
@@ -1219,21 +1219,31 @@ fn run_f5_crack(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// stegpy 图像隐写提取（PNG/BMP 像素通路 + JPEG DCT 通路，自动识别位深，可选口令解密）。
+/// stegpy 图像/音频隐写提取（PNG/BMP 像素、JPEG DCT、GIF 索引、WebP、WAV，自动识别位深）。
 fn run_stegpy(cli: &Cli) -> anyhow::Result<()> {
     let raw = std::fs::read(&cli.input)?;
     let is_png = raw.starts_with(b"\x89PNG\r\n\x1a\n");
     let is_bmp = raw.starts_with(b"BM");
     let is_jpeg = raw.len() >= 3 && raw.starts_with(b"\xFF\xD8\xFF");
-    if !is_png && !is_bmp && !is_jpeg {
-        anyhow::bail!("--stegpy 仅支持 PNG/BMP/JPEG 输入（GIF/WebP/音频待后续）");
+    let is_gif = raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a");
+    let is_webp = raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP";
+    let is_wav = raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WAVE";
+    if !is_png && !is_bmp && !is_jpeg && !is_gif && !is_webp && !is_wav {
+        anyhow::bail!("--stegpy 仅支持 PNG/BMP/JPEG/GIF/WebP/WAV 输入");
     }
 
+    let password = cli.stegpy_password.as_deref();
     let payload = if is_jpeg {
-        stegpy::extract_jpeg(&raw, cli.stegpy_password.as_deref())?
+        stegpy::extract_jpeg(&raw, password)?
+    } else if is_gif {
+        stegpy::extract_gif(&raw, password)?
+    } else if is_webp {
+        stegpy::extract_webp(&raw, password)?
+    } else if is_wav {
+        stegpy::extract_wav(&raw, password)?
     } else {
         let img = imageio::Image::load(&cli.input)?;
-        stegpy::extract(&img, cli.stegpy_password.as_deref())?
+        stegpy::extract(&img, password)?
     };
     let name = payload.filename.as_deref().unwrap_or("（无文件名）");
     let encryption = if payload.encrypted {

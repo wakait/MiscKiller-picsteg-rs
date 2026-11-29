@@ -18,6 +18,9 @@
 *.jpg binary
 *.jpeg binary
 *.bmp binary
+*.gif binary
+*.webp binary
+*.wav binary
 *.7z binary
 *.zip binary
 *.sha256 text
