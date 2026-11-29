@@ -19,6 +19,8 @@
 | 元数据检查 | exiftool | 解析 PNG 文本块，以及 JPEG 的 EXIF、XMP、Photoshop、COM 注释段 |
 | 文件雕刻/分离 | foremost、binwalk | 内置 13 种文件签名，识别追加或嵌套的嵌入文件并可导出 |
 | PNG 宽高爆破 | stegsolve | 基于 IHDR 的 CRC32 还原被篡改的真实宽高，并可写回修复 |
+| PNG 结构审计 | pngcheck | 逐块重解析 PNG，校验签名/CRC32/块顺序/IHDR 合法性/IEND 后追加数据，回答容器是否被手工篡改或拼接 |
+| 位平面可视化 | stegsolve | 把各通道 bit0-7 渲染为黑白 PNG，人工研判 LSB 平面是否出现结构化文字或异常规律 |
 | 加密载荷爆破 | stegseek | 针对 OpenStego 载荷进行字典攻击（PBKDF2 + AES） |
 | steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原候选口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
@@ -194,6 +196,48 @@ chi-square[A]: 通道恒定或有效配对不足，跳过
 结论分三档：p≥0.95 为"疑似 LSB 嵌入"（亮红）、0.5–0.95 为"部分嵌入可疑"（黄色）、<0.5 为"未见显著 LSB 均衡"（灰色）。
 
 > **能力边界**：卡方攻击仅对**顺序、LSB 位平面替换**敏感。对随机/非顺序散布、非 LSB 位（如藏在 bit3）、调色板索引 BMP、极低比例嵌入、以及 F5/steghide 等 JPEG DCT 域算法无效；自然高纹理图也可能偶现高 p，须与 LSB 提取、文件雕刻等结果交叉验证。该功能仅支持 PNG/BMP，JPEG 请使用 `--jpeg-stego`。
+
+## PNG 结构完整性审计（pngcheck 类）
+
+从原始字节逐块重解析 PNG，按 RFC 2083 / ISO 15948 的核心规则检查容器结构，回答"文件是否被手工篡改/拼接"，与像素域 LSB 分析互补：
+
+- **签名与边界**：8 字节 PNG 签名、块长度字段是否截断/越界；
+- **CRC32**：每块的 CRC32 与重算值是否一致（复用 `pngcrack` 的查表实现）；
+- **IHDR/IDAT/IEND 规则**：IHDR 必须首位且唯一、IEND 必须末位且唯一、IDAT 连续性、未知关键块（critical chunk）告警；
+- **追加数据**：IEND 之后是否存在附加字节（文件拼接/隐藏容器的常见痕迹）。
+
+问题分三级：`错误`（结构违规、CRC 失配、截断）、`警告`（IEND 后追加、IDAT 夹断等可疑情形）、`信息`。核心为零 IO 纯函数，截断/越界一律降级为 issue 而非 panic。
+
+```bash
+# 输出分级问题清单（无异常时仅报告解析块数）
+misc_killer_picsteg_rs --png-audit 可疑.png
+```
+
+输出示例（IEND 后有追加数据）：
+
+```text
+[i] 共解析 3 个块，发现 1 个问题：
+  [警告] offset=218      IEND: IEND 之后存在 874 字节追加数据（常见于文件拼接/隐藏容器）
+汇总：错误 0 警告 1 信息 0
+```
+
+> **能力边界**：只校验 PNG **容器结构**，不检测像素域 LSB 隐写（那是卡方/位平面的职责），也不做 PLTE/tRNS/APNG 等深度语义校验与 zlib 流内部完整性检查。该功能也已并入 `--analyze` 流水线（位图第 7 步，仅 PNG 触发）。
+
+## 位平面（bit plane）可视化导出
+
+把 RGBA8 像素中指定通道的某一个二进制位（bit0=LSB … bit7=MSB）提取出来，渲染成黑白二值灰度 PNG：该位为 1 记白（255）、为 0 记黑（0）。自然图像的高位平面连续、接近原图轮廓，低位平面呈细碎随机噪点；若 LSB 平面出现结构化文字/图案或异常规律，往往提示像素域 LSB 隐写（stegsolve 同类人工研判）。
+
+```bash
+# 导出默认 R/G/B 三通道的全部 8 个位平面（24 张 PNG）到指定目录
+misc_killer_picsteg_rs --bitplanes --bitplane-out planes 图片.png
+
+# 只导出 B 通道的 bit0/bit1（通道复用 --chi-channel，位用 --bp-bits）
+misc_killer_picsteg_rs --bitplanes --bitplane-out planes --chi-channel b --bp-bits 0,1 图片.png
+```
+
+文件命名 `{图片名}_{R|G|B|A}_bit{0..7}.png`，导出目录不存在会自动创建。
+
+> **能力边界**：产出的是**辅助人工研判的可视化材料，不是确定性检测结论**；仅反映像素域位平面，对 JPEG DCT 域算法（F5/steghide/JSteg）、调色板索引隐写不适用，加密/压缩载荷可能只呈随机噪点。需结合 LSB 提取、卡方 p 值交叉验证。
 
 ## wbStego 载荷提取（BMP/PNG）
 
@@ -414,11 +458,15 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--chi-square` | 启用 PNG/BMP 的 LSB 卡方（chi-square）统计攻击 |
 | `--chi-channel <通道>` | 卡方分析通道，r/g/b/a 组合或 all，默认 rgb |
 | `--chi-blocks <N>` | 卡方分块曲线的块数，默认 20 |
+| `--bitplanes` | 启用位平面可视化导出（仅 PNG/BMP，需配合 `--bitplane-out`） |
+| `--bitplane-out <目录>` | 位平面 PNG 导出目录，不存在会自动创建 |
+| `--bp-bits <规格>` | 要导出的位平面：all、单个 0-7 或逗号列表，默认 all；通道复用 `--chi-channel` |
+| `--png-audit` | 启用 PNG 结构完整性审计（CRC/块顺序/IHDR/IEND 后追加，仅 PNG） |
 
 ## 支持的图片格式
 
-- **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻、Camouflage 隐藏文件还原，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
-- **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego 载荷提取（含 4.x 块加密、2.x/3.x legacy 解密/爆破与 even 逆散布）
+- **PNG**：完整支持 LSB 分析、LSB 卡方攻击、位平面可视化、PNG 结构完整性审计、文本块元数据、IHDR 爆破、文件雕刻、Camouflage 隐藏文件还原，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
+- **BMP**：完整支持 LSB 分析、LSB 卡方攻击、位平面可视化，以及 wbStego 载荷提取（含 4.x 块加密、2.x/3.x legacy 解密/爆破与 even 逆散布）
 - **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、F5 确定性提取与口令字典爆破、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
 
 ## 工作原理简述
