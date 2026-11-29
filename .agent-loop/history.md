@@ -386,3 +386,21 @@
 - **本地验证**: Windows 117 单测 + 15 集成全过；WSL Kali 118 单测 + 19 集成（含 6 个 `cfg(unix)` 符号链接用例）全过；fmt/clippy `-D warnings`/dev-release 全过
 - **状态**: 四并行分支（Node24 actions 升级、wbStego4 无加密提取、steghide 安全加固、steghide BMP 支持）已全部落地 main；`agent/*` 分支保留待清理
 - **下一步行动**: 发布新版本（当前发布点仍为 v0.2.0，main 已领先大量功能）；继续 backlog：wbStego4 加密/even 载荷逆向、GATE 隔离 VM 动态证据
+
+### Iteration #21 - wbStego4 加密载荷口令解密（2026-11-29）
+- **Commit**: `29e6900`（4 算法解密 + 5 集成测试）、`cc90e78`（错误口令不静默成功）
+- **分支**: `agent/wbstego-encrypted`（基于已合并四分支的 main `dac98d3`）
+- **格式逆向来源**: 下载 wbStego4.3open 官方源码包（`wbs43open-src.zip`，作者站 bailer.at），精读 `EncryptedDataFile.pas` 与内置 DCPCrypt 库（`DCPblockciphers.pas` / `DCPblowfish` / `DCPtwofish` / `DCPcast128` / `DCPrijndael` / `DCPsha1`），全部参数经官方样本逐字节验证，非猜测
+- **锁定的加密规格**:
+  - 帧：`[size3][00 FF 01][算法号][密文]`，算法 1=Blowfish、2=Twofish、3=CAST128、4=Rijndael；密文外无填充（长度与明文一致）
+  - 密钥 = `SHA-1(口令)` 20 字节（官方 `GenerateKey` + keySize=160bit）；CAST128 取前 16 字节（官方 keySize=128）；Twofish 补零到 24 字节（DCPCrypt `Size<=192→192`）；Rijndael 补零到 24 字节（`Size<=24 字节→KC=6`，即 AES-192）
+  - IV=nil 的真实语义：源码 `DCP1COMPAT` 被注释，但**官方二进制实测按 0xFF 初值**（`CV0=E(0xFF^block)`）；反推验证：Blowfish `D(C1) xor "txtSuper"` 恰等于 `E(FF^8)`
+  - CBC 整块标准；尾部不足一块时 DCPCrypt 特殊处理 `CV:=E(CV)` 再异或
+  - 加密前官方必先 `Prepend3CharExt`，解密结果前 3 字节为扩展名标记，工具剥离后与无加密路径输出一致
+- **依赖**: 新增 `sha1`/`blowfish`/`twofish`/`cast5` 四个 RustCrypto 纯 Rust crate（cipher 0.4 / digest 0.10 家族，与既有 aes/sha2 同代），零 C 绑定
+- **CLI**: 新增 `--wbstego-password`；无口令时明确提示，错误口令先经扩展名标记校验拒绝（约 97% 排除率），未排除者按正文可打印比例给出"口令可能错误"告警（加密帧无认证码，格式限制如实说明）
+- **验证**: Windows 118 单测 + 15 steghide 集成 + 5 wbstego 集成全过；四算法 CLI 均解出 `txt/SuperSecretMessage`；错误口令、无口令、无加密回归、写盘全部按预期
+- **云端**: build-loop run `46216664521` 四平台 success、`annotations=0`；云端 Windows 产物复验四算法均输出 `size=26 标记="txt" 载荷 19 字节`
+- **发现的缺陷与修复**: 云端复验发现错误口令 `bad` 可凭解出合法标记 `YIQ` 通过（3 字节校验假阳性率约 2.7%），已增加正文可打印比例告警，测试改为断言"不静默成功"
+- **边界**: even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只识别报错；2.x/3.x 的 BBS 密钥流（MLKBBSGenerator）依赖 Delphi 有符号整数溢出语义，风险高、样本少，暂不实现
+- **下一步行动**: 合并本分支到 main；评估发布 v0.3.0（main 已累计 wbstego/steghide-BMP/加固/Node24 及加密解密）
