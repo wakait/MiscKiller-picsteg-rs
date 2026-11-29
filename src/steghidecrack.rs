@@ -166,7 +166,7 @@ fn verify_magic(seed: u32, embedded: &[u8]) -> bool {
                 + ((state as f64 / TWO_POW_32) * (num_samples - sv_idx) as f64) as u32;
             let val_idx = val_idx as usize;
 
-            // RNG 碰撞检测：与已选索引重复则视为通过（stegseek 同款策略）
+            // stegseek 同款策略：碰撞仅作为快速预检放行，仍须由完整提取复核。
             if rng_buf.iter().take(sv_idx).any(|&v| v == val_idx as u32) {
                 return true;
             }

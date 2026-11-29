@@ -150,6 +150,83 @@ fn writes_safe_embedded_filename_by_default() {
 }
 
 #[test]
+fn refuses_to_overwrite_input_with_default_embedded_filename() {
+    let dir = TestDir::new();
+    let input = dir.path().join("known.txt");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&input, &original).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            input.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[test]
+fn refuses_explicit_output_aliasing_input() {
+    let dir = TestDir::new();
+    let input = dir.path().join("carrier.jpg");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&input, &original).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            input.to_str().unwrap(),
+            "--crack-out",
+            input.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[test]
+fn refuses_output_hard_link_to_input() {
+    let dir = TestDir::new();
+    let input = dir.path().join("carrier.jpg");
+    let output = dir.path().join("known.txt");
+    let original = fs::read(fixture("steghide_enc_zlib.jpg")).unwrap();
+    fs::write(&input, &original).unwrap();
+    fs::hard_link(&input, &output).unwrap();
+    let result = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            input.to_str().unwrap(),
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("输出路径与输入文件相同"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
+    assert_eq!(fs::read(output).unwrap(), original);
+}
+
+#[test]
 fn wrong_password_preserves_existing_output() {
     let dir = TestDir::new();
     let output_path = dir.path().join("payload.bin");

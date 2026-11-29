@@ -421,6 +421,105 @@ fn safe_embedded_filename(name: &str) -> anyhow::Result<&str> {
     Ok(name)
 }
 
+fn normalized_path(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let name = path.file_name().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "无效输出路径")
+            })?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(parent.canonicalize()?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn same_file_identity(input: &Path, output: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let input = std::fs::metadata(input)?;
+        let output = std::fs::metadata(output)?;
+        Ok(input.dev() == output.dev() && input.ino() == output.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::fs::File;
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            size_high: u32,
+            size_low: u32,
+            number_of_links: u32,
+            index_high: u32,
+            index_low: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut c_void,
+                information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        fn information(path: &Path) -> std::io::Result<ByHandleFileInformation> {
+            let file = File::open(path)?;
+            let mut information = ByHandleFileInformation {
+                attributes: 0,
+                creation_time: FileTime { low: 0, high: 0 },
+                last_access_time: FileTime { low: 0, high: 0 },
+                last_write_time: FileTime { low: 0, high: 0 },
+                volume_serial_number: 0,
+                size_high: 0,
+                size_low: 0,
+                number_of_links: 0,
+                index_high: 0,
+                index_low: 0,
+            };
+            let result =
+                unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
+            if result == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(information)
+        }
+
+        let input = information(input)?;
+        let output = information(output)?;
+        Ok(input.volume_serial_number == output.volume_serial_number
+            && input.index_high == output.index_high
+            && input.index_low == output.index_low)
+    }
+}
+
+fn ensure_output_differs_from_input(input: &Path, output: &Path) -> anyhow::Result<()> {
+    let input = normalized_path(input)?;
+    let output = normalized_path(output)?;
+    if input == output || (output.exists() && same_file_identity(&input, &output).unwrap_or(false))
+    {
+        anyhow::bail!("输出路径与输入文件相同，拒绝覆盖输入：{:?}", output);
+    }
+    Ok(())
+}
+
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -528,6 +627,7 @@ fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
 
     let extracted = steghidecrack::extract_steghide(&cli.input, password)?;
     let out_path = steghide_output_path(&extracted, cli.crack_out.clone())?;
+    ensure_output_differs_from_input(&cli.input, &out_path)?;
 
     println!(
         "{} 原始文件名={:?} 大小={} 字节 压缩={} CRC32={}",
