@@ -517,10 +517,27 @@ fn same_file_identity(input: &Path, output: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn output_path_without_following_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let name = anchored
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "无效输出路径"))?;
+    let parent = anchored
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.canonicalize()?.join(name))
+}
+
 fn ensure_output_differs_from_input(input: &Path, output: &Path) -> anyhow::Result<PathBuf> {
     let input = normalized_path(input)?;
-    let output = normalized_path(output)?;
-    if input == output || (output.exists() && same_file_identity(&input, &output)?) {
+    let output = output_path_without_following_symlink(output)?;
+    let resolved_output = normalized_path(&output)?;
+    if input == resolved_output || (output.exists() && same_file_identity(&input, &output)?) {
         anyhow::bail!("输出路径与输入文件相同，拒绝覆盖输入：{:?}", output);
     }
     Ok(output)
@@ -602,6 +619,15 @@ fn write_output_atomic_attempt(path: &Path, data: &[u8], temp: &Path) -> std::io
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
+        // 若输出路径本身是符号链接，先删除链接本身（remove_file 不跟随链接），
+        // 避免 rename 在部分文件系统上写穿到链接目标、破坏无关文件。
+        if path
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            std::fs::remove_file(path)?;
+        }
         replace_file(temp, path)
     })();
     if let Err(error) = result {
@@ -1336,5 +1362,31 @@ mod tests {
         ] {
             assert!(safe_embedded_filename(name).is_err(), "accepted {name:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_path("symlink-rewrite");
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("known.txt");
+        let target = dir.join("keep.txt");
+        std::fs::write(&target, b"do not overwrite").unwrap();
+        symlink(&target, &output).unwrap();
+
+        write_output_atomic(&output, b"KNOWN_PLAINTEXT").unwrap();
+
+        // 链接目标内容必须原样保留
+        assert_eq!(std::fs::read(&target).unwrap(), b"do not overwrite");
+        // 输出路径不再是符号链接，且内容为新数据
+        assert!(
+            !std::fs::symlink_metadata(&output)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"KNOWN_PLAINTEXT");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
