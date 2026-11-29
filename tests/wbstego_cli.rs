@@ -124,3 +124,83 @@ fn writes_decrypted_payload_to_file() {
     assert_eq!(fs::read(&out_path).unwrap(), b"SuperSecretMessage\n");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 在临时目录写入字典文件，返回路径。
+fn write_wordlist(name: &str, lines: &[&str]) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("misc_killer_wbwl_{}_{}", std::process::id(), name));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wordlist.txt");
+    fs::write(&path, lines.join("\n")).unwrap();
+    path
+}
+
+#[test]
+fn cracks_all_four_ciphers_with_wordlist() {
+    // 字典前 4 项为干扰口令，正确口令 "1" 位于第 5 行
+    for (name, _algo) in [
+        ("wbsteg_blowfish_pass_1.bmp", 1u8),
+        ("wbsteg_twofish_pass_1.bmp", 2),
+        ("wbsteg_cast128_pass_1.bmp", 3),
+        ("wbsteg_rijndael_pass_1.bmp", 4),
+    ] {
+        let wordlist = write_wordlist(name, &["123456", "password", "letmein", "abc", "1"]);
+        let path = sample(name);
+        let output = run(&[
+            "--wbstego-crack",
+            "--wordlist",
+            wordlist.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{name}: {}", stderr(&output));
+        let out = stdout(&output);
+        assert!(out.contains("password=\"1\""), "{name} 应命中口令 1: {out}");
+        assert!(out.contains("共尝试 5 个候选"), "{name}: {out}");
+        let _ = fs::remove_dir_all(wordlist.parent().unwrap());
+    }
+}
+
+#[test]
+fn crack_reports_miss_and_rejects_plaintext_frames() {
+    let wordlist = write_wordlist("miss", &["aaa", "bbb"]);
+    // 字典不含正确口令：正常退出且报告未命中
+    let output = run(&[
+        "--wbstego-crack",
+        "--wordlist",
+        wordlist.to_str().unwrap(),
+        sample("wbsteg_rijndael_pass_1.bmp").to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+    assert!(stdout(&output).contains("未命中"), "{}", stdout(&output));
+
+    // 无加密帧：明确提示无需爆破
+    let output = run(&[
+        "--wbstego-crack",
+        "--wordlist",
+        wordlist.to_str().unwrap(),
+        sample("wbsteg_noenc.bmp").to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("未加密"), "{}", stderr(&output));
+    let _ = fs::remove_dir_all(wordlist.parent().unwrap());
+}
+
+#[test]
+fn crack_writes_body_to_file() {
+    let wordlist = write_wordlist("write", &["1"]);
+    let dir = std::env::temp_dir().join(format!("misc_killer_wbcrack_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let out_path = dir.join("body.bin");
+    let output = run(&[
+        "--wbstego-crack",
+        "--wordlist",
+        wordlist.to_str().unwrap(),
+        sample("wbsteg_blowfish_pass_1.bmp").to_str().unwrap(),
+        "--wbstego-out",
+        out_path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(&out_path).unwrap(), b"SuperSecretMessage\n");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(wordlist.parent().unwrap());
+}

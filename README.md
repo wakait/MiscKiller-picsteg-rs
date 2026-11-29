@@ -23,7 +23,7 @@
 | steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原候选口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
-| wbStego4 载荷提取 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密与 4.x 块加密（口令解密） |
+| wbStego4 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密与字典爆破 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
 | 压缩数据识别 | zsteg | 自动识别 zlib 压缩流并尝试解压 |
 | 专有格式识别 | zsteg | 识别 OpenStego、wbStego 等工具的特征头 |
@@ -215,6 +215,9 @@ misc_killer_picsteg_rs --wbstego-extract --wbstego-out payload.bin 隐写.bmp
 
 # 4.x 块加密帧：提供口令解密（错误口令会被扩展名标记校验拒绝）
 misc_killer_picsteg_rs --wbstego-extract --wbstego-password 口令 --wbstego-out payload.bin 加密.bmp
+
+# 4.x 块加密帧：不知道口令时用字典爆破
+misc_killer_picsteg_rs --wbstego-crack --wordlist 字典.txt --wbstego-out payload.bin 加密.bmp
 ```
 
 输出示例：
@@ -225,7 +228,7 @@ misc_killer_picsteg_rs --wbstego-extract --wbstego-password 口令 --wbstego-out
 [i] 已将 19 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例并给出明确告警，但工具无法在数学上强证明口令唯一。even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只做识别与中文报错。
+> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只做识别与中文报错。
 
 ## JPEG DCT 域隐写分析
 
@@ -330,8 +333,9 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--jsteg` | 启用 JPEG JSteg（DCT 域 LSB）检测与载荷提取 |
 | `--jsteg-out <路径>` | 将 JSteg 提取的原始字节写入该路径 |
 | `--wbstego-extract` | 启用 wbStego4 载荷提取（BMP/PNG；无加密帧直读，加密帧需配合 `--wbstego-password`） |
+| `--wbstego-crack` | 启用 wbStego4 加密帧口令字典爆破（配合 `--wordlist`，启发式判定并标注强弱命中） |
 | `--wbstego-password <口令>` | wbStego 加密载荷解密口令（Blowfish/Twofish/CAST128/Rijndael） |
-| `--wbstego-out <路径>` | 将 wbStego 提取的载荷写入该路径；缺省时打印到 stdout |
+| `--wbstego-out <路径>` | 将 wbStego 提取/爆破出的载荷正文写入该路径；缺省时打印到 stdout |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
 | `--stego-out <路径>` | 将盲检测完整文本报告写入该路径 |
 | `--chi-square` | 启用 PNG/BMP 的 LSB 卡方（chi-square）统计攻击 |
