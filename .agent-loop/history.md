@@ -338,3 +338,31 @@
 - **最终基准与静态复核（2026-11-29）**: Windows release 对 100001 个候选命中 `ctf123`，Exit 0、`814ms`；Rust 与同源 stegseek 0.6 输出均为 240 字节，SHA-256 同为 `6f3a63dac3f73330c2b8fb984d58dbd9101ffd4579d4a45342484418cf34b4e4`，`cmp` 为 0。产物 SHA-256 `12c4a571258b7477e825422e6c0d4c13c138bf67b6bd724a34d9237451997d66`，PE 自写解析与 GNU `objdump` 交叉审计无网络导入、无延迟导入；证据为 `.local-logs/steghide_bench/*reviewfix*` 与 `.local-logs/vm_gate/*reviewfix*`
 - **GATE 取证脚本审计（2026-11-29）**: 合成 pcap 回归确认旧过滤只统计非回环 IP + ARP，会漏计 LLDP 等非 IP 二层流量；先确认测试失败，再将 `NON_LOOPBACK_FILTER` 改为“排除双端均为回环的 IP/IPv6，其余全部计数”，回归正确命中帧 2/3/5/6。依赖检查改为逐项中文报错，修复 WSL 缺 `ping` 时静默 Exit 1 的问题；tshark 抓包与离线分析统一加 `-n`，避免名称解析干扰零外联证据。WSL Kali 使用 busybox ping 做端到端自测：sidecar、四项黄金结论、JSteg 3676 字节/SHA-256、回环正向控制、非回环 0 帧均通过；自测目录 `.local-logs/vm_gate/selftest_wsl_20261129c/` 已写 `NOT_GATE_EVIDENCE.txt`，不是隔离 VM 证据
 - **GATE 状态**: 仍为 RECHECK；P1 改动未提交、未推送、未开 PR，完整 `ci.yml` 与隔离 VM 动态证据尚未覆盖。供应链与静态审计通过不等于 GATE PASS，五线全过前不得进入交付包
+
+### Iteration #17 - steghide 输出别名防护与末级符号链接语义整改（2026-11-29）
+- **Commit**: `128d016`（默认/显式输出及硬链接别名拒绝）、`a60c029`（相对路径锚定工作目录与身份错误传播）、`24ff889`（Unix 符号链接回归）、`1a058c2`（末级符号链接 no-follow 写出整改）；四个提交均已推送到 `agent/steghide-hardening`
+- **改动要点**:
+  - 提取前规范化输入与输出并比较路径及文件身份；Windows 使用 `GetFileInformationByHandle` 的卷序列号 + 文件索引，Unix 使用 `dev`/`ino`，覆盖默认输出、显式 `--crack-out`、相对/绝对路径、硬链接
+  - 输出路径锚定当前工作目录，规范化父目录后用于实际写出，避免相对输入绕过；文件身份查询错误直接传播，不再静默放行
+  - 新增 Unix 输出链接到输入、输入链接到默认输出目标、父目录链接别名回归；复审发现规范化会跟随非输入输出链接并覆盖目标，先补失败回归确认，再改为不跟随末级链接、原子替换链接本身且保持目标不变
+  - `write_output_atomic_attempt` 在 rename 前用 `symlink_metadata` 判定末级符号链接并先 `remove_file` 删除链接本身（不跟随），杜绝写穿链接目标
+- **本轮云端闭环新发现并修复的两个真实缺陷（主会话独立验证）**:
+  1. **相对路径绕过（`a60c029`）**：默认输出为裸相对路径、输入为绝对路径时，`normalized_path` 未统一基准目录导致别名比较漏判，云端产物实测可覆盖同名输入。修复为相对路径先锚定 `current_dir()` 再规范化，新增 `refuses_relative_input_aliasing_default_embedded_filename` 回归
+  2. **末级符号链接写穿（`1a058c2`）**：CI linux job（run `46210314518`）实测 `replaces_non_input_output_symlink_without_overwriting_target` 失败，`fs::read(keep.txt)` 实际值为明文而非 `do not overwrite`，证明写入穿透符号链接。本地 WSL ext4/DrvFs 探针证明 `rename(2)` 原语本身不跟随，差异在写入路径；改为 rename 前先删末级链接后转绿
+- **独立复审**: 二次复复审无剩余 Critical/Important；确认规范化路径实际用于写出、身份错误已传播、相对/绝对路径与硬链接/符号链接别名均正确拒绝。残留 TOCTOU 需并发篡改输出目录或临时文件，超出既定威胁模型，如实保留记录
+- **本地验证**: Windows `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cargo build --profile dev-release` 全过（**98 单测 + 15 集成**，新增 cfg(unix) 用例在 Windows 条件编译跳过）；WSL Kali `cargo test` 全过（**99 单测 + 19 集成**，含新增 `atomic_write_replaces_symlink_without_touching_target`）。末级符号链接新回归在旧实现上确实因目标被覆盖而失败，整改后通过
+- **云端 CI 与端到端证据**: build-loop run `46211912403` 四平台（windows-msvc/linux-musl/macos-x86_64/macos-aarch64）全部 success、`annotations=0`。下载 Windows 与 Linux 云端产物复验：相对路径同名别名正确拒绝且输入哈希不变、正常提取明文 `KNOWN_PLAINTEXT_1234567890_END` 正确；Linux 产物在 ext4 上符号链接被替换为普通文件且目标 `keep.txt` 保持 `do not overwrite`、指向输入的链接被 Exit 1 拒绝且载体 5758 字节无损
+- **文档登记**: 备赛工具报告 3.1 增加输出别名防护追加块，3.2 第 10 行同步当前分支与缺口
+- **GATE 状态**: 仍为 RECHECK。代码已推送且四平台 CI 全绿，但尚未合入 main、未发布；隔离 VM 首跑、快照回滚与零外联 pcap 仍未取得。静态审计和本地/CI 测试不替代动态证据，不得据此提升 GATE
+- **下一步行动**: 进入多分支整合（见 Iteration #18）；隔离 VM 动态证据仍需用户在授权环境执行 `gate_vm_v020.sh` 后补入报告并重新裁决。未完成前禁止进入交付包
+
+### Iteration #18 - 多 agent 并行分支收口与整合（2026-11-29）
+- **背景**: 用户要求“多个 agent 同步推进”。从 main `c6e0e1a` 切三个 git worktree 物理隔离并行开发，文件级隔离（workflow / 新 `wbstego.rs` / `steghidecrack.rs`），各自推送独立触发 build-loop，无合并冲突面（`main.rs`/`README.md` 在不同分支物理隔离，整合时统一协调）
+- **四个并行分支（本地与远程均已同步）**:
+  - `agent/node24-upgrade` `9339b10`：actions 升 Node24（checkout v4→v7、upload-artifact v4→v7、download-artifact v4→v8、action-gh-release v2→v3，rust-cache 保持 v2）；run `46199251026` 四平台 success、`annotations=0`，Node20 弃用注解确认归零
+  - `agent/wbstego-extract` `222687f`：新增 `src/wbstego.rs`（wbStego4 BMP/PNG 无加密载荷提取，`--wbstego-extract`）；run `46207667187` 四平台 success、注解 0；云端产物 4 个无加密样本还原 `SuperSecretMessage`（19B 写盘逐字节正确），加密/even/mix 样本中文明确报错不支持
+  - `agent/steghide-bmp` `a3a2b49`：steghide BMP 载体爆破+提取（SamplesPerVertex=2、EmbValueModulus=4、独立 BMP 解析）；run `46200956490` 四平台 success、注解 0；云端产物加密/无加密 BMP 与官方 steghide 逐字节一致、错误口令 Exit 1、8-bit BMP 中文拒绝、JPEG 回归 240B CRC 通过
+  - `agent/steghide-hardening`：见 Iteration #17（基于含 Phase 2 的 `agent/steghide-crack`，是唯一带完整安全加固的分支）
+- **基线差异（整合关键）**: `steghide-bmp` 基于**不含 Phase 2** 的旧 main，独立实现了一份 `steghidecrack.rs`（1148 行）；`hardening` 基于含 Phase 2 的分支并大改同一文件 + `main.rs`。二者合并必有冲突，整合顺序定为 node24 → wbstego → hardening → 最后 rebase steghide-bmp
+- **整合方式（用户决策）**: 在 `agent/integration` 集成分支上逐个合并并解冲突，全量 precheck + 四平台 CI 通过后交用户复核，不擅自 push main
+- **下一步行动**: 执行整合并在集成分支验证；worktree 在分支合并后 `git worktree remove` 清理
