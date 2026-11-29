@@ -560,3 +560,18 @@
 - **文档/分发**（`8c75836`）: README 更新功能表、stegpy 章节（GIF/WebP/WAV 原理与边界）、参数表、格式支持与原理简述；功能菜单 [19] 与使用说明同步格式范围
 - **云端**: main CI run `46261834907` 六 job success
 - **下一步行动**: 备选发布 v0.3.4 纳入 GIF/WebP/WAV；OpenPuff 仍需官方样本+口令或公开编码规范后再评估
+
+### Iteration #32 - OpenPuff 可行性确认与 v0.3.4 发布（2026-11-29，已完成）
+- **OpenPuff 调研（用户选择暂缓）**:
+  - 官方 v4.01 发布包下载并实测：`OpenPuff.exe` 在本机可正常启动（窗口标题确认）；32 位 PE、未加壳、520KB，导入 `libObfuscate.dll` 的 `Multi_CBC_*`、`Scramble_*`、`CSPRNG_*` 等 11 个函数
+  - `libObfuscate v2.00` 源码确认仅含 16 种加密、CSPRNG、Scramble/Descramble，**不含载体编码层**；隐写编码在闭源 exe 内
+  - 手册确认完整链路：A/B 双口令多加密 → C 口令全局洗牌 → CSPRNG 洗白 → 自适应非线性编码；每载体 16 个 128-bit IV、多载体链、位选择等级
+  - 公开渠道无任何 OpenPuff 提取实现；完整提取必须逆向闭源编码层，工作量与不确定性高。本机有 IDA 9.3/x32dbg，但用户选择暂缓，先发版
+- **v0.3.4 发布**:
+  - 版本变更：`d93db3b` Cargo.toml/Cargo.lock 0.3.3→0.3.4，附注标签 `v0.3.4`
+  - 发布内容：stegpy PNG/BMP/JPEG/GIF/WebP/WAV 全通路（Iteration #30/#31），Windows portable 包含 [19] stegpy 菜单项
+  - 本地 precheck：fmt、clippy `-D warnings`、**207 单测 + 15 + 8 集成全过**、dev-release 构建、`--version`=0.3.4；GIF 跨帧/WebP 加密/WAV 明文冒烟通过
+  - 云端：release run `46265085959` 五 job success；main CI run `46265080326` 六 job success
+  - 核验：发布 10 资产（4 二进制 + 4 sha256 + portable.zip + 其 sha256），非 draft/prerelease；portable.zip 本地 SHA256 `adc765589b4362a84b546cede4d94aaaad40be3584f35ace7de1d7384605fd8e` 与 sidecar 逐字一致；解压后 `--version`=0.3.4，GIF/WebP/WAV 三条 stegpy 通路在发布 exe 上复验正确，`功能菜单.bat` 含 [19] 与 `--stegpy`
+- **OpenPuff 后续条件**: 需真实样本+三口令+位选择/载体顺序，或决定投入 IDA/x32dbg 逆向；当前 README 维持"暂不支持"及原因说明
+- **下一步行动**: 可继续 OpenPuff 逆向专项（需用户确认）、扩展其他隐写工具格式，或补充更多 stegpy 边界场景
