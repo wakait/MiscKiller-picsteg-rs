@@ -512,3 +512,18 @@
 - **发布 v0.3.3**: `73efae8` 版本 0.3.2→0.3.3，附注标签 `v0.3.3`；release run `46235246181` 五 job success，**10 资产**（原 8 + portable.zip + 其 sha256）非 draft
 - **核验**: 下载云端 portable.zip，SHA256 `f1b6ed78…0c89` 与 sidecar 逐字一致；解压结构完整、exe `--version`=0.3.3、双击一键分析 err=0 并正确落盘
 - **下一步行动**: 备选加密 even（先解密再逆散布）、stegpy/OpenPuff 等新格式；如需 Linux/macOS 同类开箱包可再扩展
+
+### Iteration #29 - 加密 even 帧支持（2026-11-29，已完成）
+- **目标**: 补齐 wbStego even 的最后缺口——先 Crypt/mix 或 4.x 块加密、再做均匀散布的帧
+- **实现**（`8e4fc56`）:
+  - `parse_frame` 拆为公开包装 + 私有 `parse_frame_impl(stream, password, allow_even)`；even 分支逆散布后得到完整内层帧 `[inner_size3][field...]`，直接递归调用 `parse_frame_impl(&recovered, password, false)`，复用既有「明文 / 00 FF 4.x 加密 / control-byte legacy」三条通路，无需重复解密逻辑
+  - `allow_even` 仅在递归时置 false，禁止嵌套 even 造成无限递归/栈溢出
+  - `--wbstego-crack` 对 even 帧的提示改为：无加密 even 用 `--wbstego-extract`，加密 even 用 `--wbstego-extract --wbstego-password`，并明确 even 暂不支持字典爆破（不误导）
+- **测试**（净增 2，共 182 单测）:
+  - `decrypts_mix_even_frame_with_password`：mix even + 口令 `1` → `txt` + `SuperSecretMessage\n`
+  - `decrypts_rijndael_even_frame_with_password`：Rijndael even + 口令 `pass` → 同上
+  - `encrypted_even_frame_requires_password`：缺口令必须明确提示，不输出乱码
+  - 原「加密 even 一律报错」用例已随行为变更移除
+- **端到端**: mix even（口令 1）与 Rijndael even（口令 pass）均正确解出 19 字节；缺口令提示准确；无加密 even、普通 4.x/legacy/无加密帧回归全部正常；已知不兼容样本 `wbsteg_mixenc_pass_pass_even.bmp` 照实输出不可读字节、不崩溃、不伪造
+- **质量**: fmt / clippy `-D warnings` / 182 单测 + 15+8 集成全过；main CI run `46257817725` 六 job success
+- **下一步行动**: 备选 stegpy/OpenPuff 等新格式、加密 even 字典爆破（需逐候选逆散布+解密，成本较高）、发布 v0.3.4
