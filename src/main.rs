@@ -28,6 +28,7 @@ mod camouflage;
 mod f5;
 mod f5crack;
 mod steghidecrack;
+mod stegpy;
 mod strings;
 mod wbstego;
 mod wbstego_legacy;
@@ -248,6 +249,18 @@ struct Cli {
     #[arg(long = "f5-crack", action = ArgAction::SetTrue)]
     f5_crack: bool,
 
+    /// stegpy 图像隐写提取（PNG/BMP，自动识别 1/2/4 位承载）
+    #[arg(long = "stegpy", action = ArgAction::SetTrue)]
+    stegpy: bool,
+
+    /// stegpy 解密口令（配合 --stegpy；加密样本必须提供）
+    #[arg(long = "stegpy-password")]
+    stegpy_password: Option<String>,
+
+    /// 将 stegpy 提取的隐藏文件写入该路径（配合 --stegpy）
+    #[arg(long = "stegpy-out")]
+    stegpy_out: Option<PathBuf>,
+
     /// JPEG DCT 域隐写盲检测（F5/steghide 启发式评分，仅 JPEG）
     #[arg(long = "jpeg-stego", action = ArgAction::SetTrue)]
     jpeg_stego: bool,
@@ -359,6 +372,11 @@ fn main() -> anyhow::Result<()> {
     // F5 口令字典爆破
     if cli.f5_crack {
         return run_f5_crack(&cli);
+    }
+
+    // stegpy 图像隐写提取
+    if cli.stegpy {
+        return run_stegpy(&cli);
     }
 
     // JPEG DCT 域隐写盲检测（F5/steghide）
@@ -1197,6 +1215,76 @@ fn run_f5_crack(cli: &Cli) -> anyhow::Result<()> {
             )
             .bright_black()
         );
+    }
+    Ok(())
+}
+
+/// stegpy 图像隐写提取（PNG/BMP 像素通路 + JPEG DCT 通路，自动识别位深，可选口令解密）。
+fn run_stegpy(cli: &Cli) -> anyhow::Result<()> {
+    let raw = std::fs::read(&cli.input)?;
+    let is_png = raw.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_bmp = raw.starts_with(b"BM");
+    let is_jpeg = raw.len() >= 3 && raw.starts_with(b"\xFF\xD8\xFF");
+    if !is_png && !is_bmp && !is_jpeg {
+        anyhow::bail!("--stegpy 仅支持 PNG/BMP/JPEG 输入（GIF/WebP/音频待后续）");
+    }
+
+    let payload = if is_jpeg {
+        stegpy::extract_jpeg(&raw, cli.stegpy_password.as_deref())?
+    } else {
+        let img = imageio::Image::load(&cli.input)?;
+        stegpy::extract(&img, cli.stegpy_password.as_deref())?
+    };
+    let name = payload.filename.as_deref().unwrap_or("（无文件名）");
+    let encryption = if payload.encrypted {
+        "已解密"
+    } else {
+        "未加密"
+    };
+    println!(
+        "{}",
+        format!(
+            "[+] stegpy 载荷：位深={} bit/字节 状态={} 文件名={:?} 大小={} 字节",
+            payload.bits,
+            encryption,
+            name,
+            payload.data.len()
+        )
+        .bright_green()
+    );
+    let preview = payload
+        .data
+        .iter()
+        .take(200)
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect::<String>();
+    println!("{}", format!("    明文预览: {preview}").bright_black());
+
+    // 官方约定：有文件名说明是文件载荷，否则是纯文本消息；两者都按原始字节写出。
+    if let Some(out_path) = &cli.stegpy_out {
+        std::fs::write(out_path, &payload.data)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节载荷写入 {}",
+                payload.data.len(),
+                out_path.display()
+            )
+            .bright_black()
+        );
+    } else if payload.filename.is_some() {
+        println!(
+            "{}",
+            "[i] 载荷为文件，建议用 --stegpy-out <路径> 写出（避免终端二进制污染）".bright_yellow()
+        );
+    } else {
+        std::io::stdout().write_all(&payload.data)?;
     }
     Ok(())
 }
