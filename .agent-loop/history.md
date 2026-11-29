@@ -376,3 +376,13 @@
 - **同步状态**: 最小整改已纳入 `agent/integration` 的 `21d0e46`，BMP 并行整合亦已完成本地全量复验；集成分支已推送至 `origin/agent/integration`（`8d466a3`），不推送 main、不开 PR、不发布。推送后的完整 CI 结果另行登记
 - **本地清理**: 按用户指令删除 `target/`、`.local-logs/`、同级 `_verify_v020/`、四个临时 worktree（`wt-node24`、`wt-steghide-bmp`、`wt-wbstego`、`wt-verify`）及 WSL `/home/kali/target-wt-verify`；保留受 Git 跟踪的源码、测试、样本与文档。本地日志和二进制不再作为可复核交付证据，后续以对应提交的 CI 结果为准
 - **GATE**: 维持 RECHECK；隔离 VM 首跑、快照/回滚、零外联 pcap 仍缺，禁止进入交付包
+
+### Iteration #20 - 四分支整合落地 main（2026-11-29）
+- **Commit**: `dac98d3`（`--no-ff` 合并 `agent/integration` → main，用户选定"本地直接合并推送 main"）
+- **集成分支验证证据**: build-loop run `46214213464` 四平台（windows-msvc/linux-musl/macos-x86_64/macos-aarch64）全部 success、`annotations=0`；云端 Windows 产物端到端复验：wbstego 无加密样本还原 `SuperSecretMessage`（19B）、JPEG steghide 加密提取 `KNOWN_PLAINTEXT_1234567890_END`、24-bit BMP 正确分派到 BMP 通路（对无 steghide 嵌入的 24-bit BMP 报 magic 失败而非格式错误）
+- **BMP 融合方式（关键决策）**: 放弃对两份独立 `steghidecrack.rs` 的逐冲突标记合并（add/add，33 处冲突），改以含 Phase 2 + 安全加固的版本为基底，引入 `CarrierParams { samples_per_vertex, emb_value_modulus, bits_per_emb_value }` 参数化载体差异（JPEG 3/2/1，BMP 2/4/2），使 Selector、magic 校验、bit 流复现、EmbData 解析、AES/zlib/CRC 全链路载体无关；新增 7 个 BMP 单测（RGB 嵌入值公式、BMP 像素收集顺序、位深/压缩拒绝、魔数分派、BMP magic 边界、每符号双 bit 展开）
+- **合并冲突处理**: `src/main.rs`（两侧 import 与模块声明合并、移除因顶层 import 而重复的局部 `use std::io::Write`）、`README.md`（格式支持列表与 steghide 章节按双载体合并）；`Cargo.toml`/`steghidecrack.rs` 均在基底上重新实现，不保留冲突标记
+- **main CI 证据**: ci.yml run `46215051203` 六 job（windows/ubuntu/macos 构建 + windows/ubuntu/macos 测试）全部 success、`annotations=0`；本地 main HEAD 与 `origin/main` 同为 `dac98d3`
+- **本地验证**: Windows 117 单测 + 15 集成全过；WSL Kali 118 单测 + 19 集成（含 6 个 `cfg(unix)` 符号链接用例）全过；fmt/clippy `-D warnings`/dev-release 全过
+- **状态**: 四并行分支（Node24 actions 升级、wbStego4 无加密提取、steghide 安全加固、steghide BMP 支持）已全部落地 main；`agent/*` 分支保留待清理
+- **下一步行动**: 发布新版本（当前发布点仍为 v0.2.0，main 已领先大量功能）；继续 backlog：wbStego4 加密/even 载荷逆向、GATE 隔离 VM 动态证据
