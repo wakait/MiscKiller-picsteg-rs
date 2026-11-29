@@ -8,3 +8,15 @@ jsteg_base.jpg / jsteg_embedded.jpg  - JSteg LSB 干净载体与系数级注入�
 steghide_embedded.jpg / steghide_full.jpg - steghide 0.6 低嵌入率与满容量样本
 steghide_smooth_base.jpg / steghide_smooth.jpg - 低纹理（非标准量化表）干净图与高嵌入率 steghide，专用于校准误报回归
 f5_embedded.jpg - F5（matthewgao 参考实现）矩阵编码样本，零系数收缩显著
+
+steghide 完整提取回归素材（tests/fixtures，steghide 0.6 生成）：
+steghide_enc_zlib.jpg         - 默认 AES + zlib，口令 secret99，明文 KNOWN_PLAINTEXT_1234567890_END
+steghide_enc_uncompressed.jpg - AES + 无压缩，口令 plain123，明文 ENCRYPTED_UNCOMPRESSED_PAYLOAD_END
+steghide_plain_zlib.jpg       - 无加密 + zlib，口令 pw，明文 ZLIB_TEST_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_END
+steghide_plain.jpg            - 无加密 + 无压缩，口令 pw123，明文 HELLO
+steghide_plain_zlib_small.jpg - 无加密 + zlib，口令 pw123，明文 HELLO
+steghide_crc_bad.jpg          - 由 steghide_plain.jpg 翻转首个明文数据位得到，magic 有效、CRC32 失败，口令 pw123
+steghide_path_traversal.jpg   - 由 steghide_plain.jpg 将嵌入文件名改为 ../sec.txt，口令 pw123，用于默认输出防穿越回归
+steghide_msg250.txt           - samples/steghide_smooth.jpg（口令 ctf123）的 stegseek 黄金提取结果
+steghide_seed_collision.jpg   - 无加密 + 无压缩 + CRC32，原口令 seed-equivalent-081561；seed-equivalent-090127 与之折叠为同一 32-bit seed
+steghide_seed_collision_nocrc.jpg - 同上的无校验和版本，用于验证 checksum-absent 载体仍可爆破与提取；结果仅为结构候选，不能证明 seed 等价性
