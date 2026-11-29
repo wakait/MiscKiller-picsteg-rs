@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "misc_killer_picsteg_rs"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aes",
  "anyhow",
