@@ -344,6 +344,36 @@ fn refuses_parent_directory_symlink_alias() {
     assert_eq!(fs::read(input).unwrap(), original);
 }
 
+#[cfg(unix)]
+#[test]
+fn replaces_non_input_output_symlink_without_overwriting_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new();
+    let output = dir.path().join("known.txt");
+    let target = dir.path().join("keep.txt");
+    fs::write(&target, b"do not overwrite").unwrap();
+    symlink(&target, &output).unwrap();
+    let result = run(
+        &dir,
+        &[
+            "--steghide-extract",
+            "--steghide-password",
+            "secret99",
+            fixture("steghide_enc_zlib.jpg").to_str().unwrap(),
+        ],
+    );
+    assert_success(&result);
+    assert_eq!(fs::read(&target).unwrap(), b"do not overwrite");
+    assert!(
+        !fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(output).unwrap(), b"KNOWN_PLAINTEXT_1234567890_END");
+}
+
 #[test]
 fn wrong_password_preserves_existing_output() {
     let dir = TestDir::new();
