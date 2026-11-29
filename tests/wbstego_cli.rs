@@ -72,7 +72,9 @@ fn encrypted_frame_without_password_hints_option() {
 }
 
 #[test]
-fn wrong_password_is_rejected() {
+fn wrong_password_is_not_silently_accepted() {
+    // wbStego 4.x 加密帧没有校验和/认证码，错误口令可能凭 3 字节扩展名标记偶然通过。
+    // 工具的真实承诺是“不静默成功”：要么硬性拒绝（Exit 1），要么输出明确的可疑告警。
     let path = sample("wbsteg_rijndael_pass_1.bmp");
     let output = run(&[
         "--wbstego-extract",
@@ -80,12 +82,19 @@ fn wrong_password_is_rejected() {
         "definitely-wrong",
         path.to_str().unwrap(),
     ]);
-    assert!(!output.status.success());
-    let err = stderr(&output);
-    assert!(
-        err.contains("口令可能错误") || err.contains("扩展名标记"),
-        "{err}"
-    );
+    if output.status.success() {
+        let out = stdout(&output);
+        assert!(
+            out.contains("口令可能错误"),
+            "错误口令未被拒绝时必须告警：{out}"
+        );
+    } else {
+        let err = stderr(&output);
+        assert!(
+            err.contains("口令可能错误") || err.contains("扩展名标记"),
+            "{err}"
+        );
+    }
 }
 
 #[test]

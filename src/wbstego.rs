@@ -64,6 +64,28 @@ pub struct WbStegoPayload {
     pub field: [u8; 3],
     /// 实际载荷字节（frame 中 field 之后、长度 size-3 的部分）
     pub body: Vec<u8>,
+    /// 加密帧解密后正文大部分不可打印，提示口令可能错误（格式本身无认证码）
+    pub suspicious: bool,
+}
+
+/// 解密正文的“可打印比例”阈值：低于该值提示口令可能错误。
+///
+/// wbStego 4.x 加密帧没有校验和或认证码，3 字节扩展名标记对错误口令只有约
+/// 97% 的排除率（首字节需字母/反斜杠、后两字节需可打印），因此补充正文可打印
+/// 比例作为启发式提示。该信号只用于告警，不改变退出码：真实二进制载荷
+/// （png/zip 等）本身可打印比例就低，无法据此硬性拒绝。
+const SUSPICIOUS_PRINTABLE_RATIO: f64 = 0.5;
+
+/// 判断正文是否“大部分不可打印”（长度不足 8 字节时不做判断）。
+fn looks_binary(body: &[u8]) -> bool {
+    if body.len() < 8 {
+        return false;
+    }
+    let printable = body
+        .iter()
+        .filter(|&&b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .count();
+    (printable as f64) / (body.len() as f64) < SUSPICIOUS_PRINTABLE_RATIO
 }
 
 /// 把 LSB 比特流按 MSB-first（先到比特进高位）打包为字节，不足 8 位的尾部丢弃。
@@ -349,7 +371,12 @@ fn parse_reversed_layout(stream: &[u8]) -> Option<WbStegoPayload> {
         body.extend_from_slice(&block[seg..2 * seg]);
         body.extend_from_slice(&block[..seg]);
         body.push(b'\n'); // 标准 body 以换行结尾
-        return Some(WbStegoPayload { size, field, body });
+        return Some(WbStegoPayload {
+            size,
+            field,
+            body,
+            suspicious: false,
+        });
     }
     None
 }
@@ -409,10 +436,13 @@ pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbSt
             is_plaintext_ext(ext),
             "wbStego 解密结果不是有效扩展名标记，口令可能错误或数据损坏"
         );
+        let body = plain[3..].to_vec();
+        let suspicious = looks_binary(&body);
         return Ok(WbStegoPayload {
             size,
             field: ext,
-            body: plain[3..].to_vec(),
+            body,
+            suspicious,
         });
     }
 
@@ -421,7 +451,12 @@ pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbSt
     if is_plaintext_ext(field) {
         let body_end = (3 + size).min(d.len());
         let body = d[6..body_end].to_vec();
-        return Ok(WbStegoPayload { size, field, body });
+        return Ok(WbStegoPayload {
+            size,
+            field,
+            body,
+            suspicious: false,
+        });
     }
 
     // 3. wbStego 2.x/3.x control byte（field 首字节高两位置位且非 ASCII 标记；
@@ -534,16 +569,24 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_frame_rejects_wrong_password() {
-        // 同一帧用错误口令解密：扩展名标记校验应失败
+    fn encrypted_frame_wrong_password_is_not_silent() {
+        // 同一帧用错误口令解密：应被扩展名标记校验拒绝，或标记 suspicious 告警。
+        // （wbStego 加密帧无认证码，3 字节标记对错误口令只有约 97% 排除率）
         let stream = vec![0x1A, 0, 0, 0x00, 0xFF, 0x01, 0x01, 0x0D, 0x43, 0xF5];
-        let err = parse_frame(&stream, Some("wrong-password"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("口令可能错误") || err.contains("扩展名标记"),
-            "实际：{err}"
-        );
+        match parse_frame(&stream, Some("wrong-password")) {
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("口令可能错误") || msg.contains("扩展名标记"),
+                    "实际：{msg}"
+                );
+            }
+            Ok(payload) => assert!(
+                payload.suspicious,
+                "错误口令若未被拒绝，必须标记可疑：field={:?} body={:?}",
+                payload.field, payload.body
+            ),
+        }
     }
 
     #[test]

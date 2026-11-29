@@ -849,6 +849,13 @@ fn run_wbstego_extract(cli: &Cli) -> anyhow::Result<()> {
         })
         .collect::<String>();
     println!("{}", format!("    明文预览: {preview}").bright_black());
+    if payload.suspicious {
+        println!(
+            "{}",
+            "[!] 解密正文大部分为不可打印字节，口令可能错误（wbStego 加密帧无认证码，无法强校验）"
+                .bright_yellow()
+        );
+    }
 
     if let Some(out_path) = &cli.wbstego_out {
         std::fs::write(out_path, &payload.body)?;

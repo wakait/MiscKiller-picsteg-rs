@@ -225,7 +225,7 @@ misc_killer_picsteg_rs --wbstego-extract --wbstego-password 口令 --wbstego-out
 [i] 已将 19 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令；错误口令凭「解密结果前 3 字节必须是合法扩展名标记」拒绝（无校验和的格式本身无法更强地证明口令唯一）。even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只做识别与中文报错。
+> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例并给出明确告警，但工具无法在数学上强证明口令唯一。even 均匀散布帧与 2.x/3.x control-byte/mix 遗留帧仍只做识别与中文报错。
 
 ## JPEG DCT 域隐写分析
 
