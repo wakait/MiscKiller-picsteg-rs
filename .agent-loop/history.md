@@ -498,3 +498,17 @@
 - **云端**: release run `46232719402` 四平台构建 + 创建发布全 success；8 资产（4 二进制 + 4 sha256），非 draft/prerelease
 - **核验**: Windows 产物本地 SHA256 `457c8679cb7718dbdb082e9313718d8aebea12763d5f7cc2b0d964f9625bf760` 与发布页 sidecar 逐字一致；`--version`=0.3.2；四项新能力冒烟（F5 爆破命中 ctf123、even 还原 txt+19B、png-audit、bitplanes 导出）全部正确
 - **下一步行动**: 备选加密 even（先解密再逆散布）、stegpy/OpenPuff 等新格式
+
+### Iteration #28 - Windows 开箱即用分发包与 v0.3.3 发布（2026-11-29，已完成）
+- **需求**: 用户希望下载 release 压缩包后，把待处理图片放进来直接双击 bat 即可使用
+- **关键前提澄清**: Camouflage 密钥经 `include_bytes!` 已编译进 exe，**分发包含 exe 即完整，无需单独密钥文件**
+- **分发模板**（`dist/windows/`，提交 `80d365a`）:
+  - `一键分析.bat`：扫描 images 目录所有 png/bmp/jpg/jpeg，逐张跑 `--analyze`，结果写 results（`*_analyze.txt`），零交互
+  - `功能菜单.bat`：18 项功能中文编号菜单（实际提示用英文 ASCII，规避代码页乱码），覆盖 LSB/卡方/雕刻/审计/位平面/Camouflage/wbStego/F5/steghide 等，含口令与字典交互
+  - `wordlist.txt` 示例字典、`使用说明.txt`（中文）、images/results 目录占位
+- **编码踩坑与定稿**: bat 中文在无 BOM UTF-8 下被 cmd 按 GBK 误解析导致命令断裂；加 BOM 又使首行 `@echo off` 失效。最终方案：**bat 运行提示全英文 ASCII + CRLF 无 BOM**（中文仅保留在文件名与 txt），`.gitattributes` 固定 `*.bat eol=crlf`；所有 `pause` 加 `< nul` 重定向，兼容管道 EOF 与人工双击
+- **CI 改造**（`e4fc773`）: release.yml 的 release job 新增「组装 Windows 开箱即用压缩包」步骤，把 Windows exe 重命名为固定短名 + 分发模板打成 `misc_killer_picsteg_rs-windows-portable.zip` 并生成 sha256，随发布上传
+- **本地验证**: 多轮真实 exe 实测——一键分析 3 图全成功、功能菜单 Camouflage 还原 19B 与 F5 字典爆破命中 ctf123（落盘 37B）均 err=0；模拟「解压到干净目录→放图→双击」开箱流程通过
+- **发布 v0.3.3**: `73efae8` 版本 0.3.2→0.3.3，附注标签 `v0.3.3`；release run `46235246181` 五 job success，**10 资产**（原 8 + portable.zip + 其 sha256）非 draft
+- **核验**: 下载云端 portable.zip，SHA256 `f1b6ed78…0c89` 与 sidecar 逐字一致；解压结构完整、exe `--version`=0.3.3、双击一键分析 err=0 并正确落盘
+- **下一步行动**: 备选加密 even（先解密再逆散布）、stegpy/OpenPuff 等新格式；如需 Linux/macOS 同类开箱包可再扩展
