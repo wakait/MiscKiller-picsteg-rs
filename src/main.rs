@@ -24,10 +24,13 @@ mod result;
 use result::DetectResult;
 mod camouflage;
 mod f5;
+mod f5crack;
 mod steghidecrack;
 mod strings;
 mod wbstego;
 mod wbstego_legacy;
+mod wbstegoeven;
+mod wbstegolegacycrack;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, ValueEnum)]
 enum BitOrder {
@@ -155,7 +158,7 @@ struct Cli {
     #[arg(long = "steghide-password")]
     steghide_password: Option<String>,
 
-    /// 爆破字典文件，每行一个候选密码（配合 --crack / --steghide-crack / --wbstego-crack）
+    /// 爆破字典文件，每行一个候选密码（配合 --crack / --steghide-crack / --wbstego-crack / --f5-crack）
     #[arg(long = "wordlist")]
     wordlist: Option<PathBuf>,
 
@@ -238,6 +241,10 @@ struct Cli {
     /// 将 F5 提取的载荷写入该文件（配合 --f5）
     #[arg(long = "f5-out")]
     f5_out: Option<PathBuf>,
+
+    /// F5 口令字典爆破（配合 --wordlist；命中后可用 --f5-out 写出载荷）
+    #[arg(long = "f5-crack", action = ArgAction::SetTrue)]
+    f5_crack: bool,
 
     /// JPEG DCT 域隐写盲检测（F5/steghide 启发式评分，仅 JPEG）
     #[arg(long = "jpeg-stego", action = ArgAction::SetTrue)]
@@ -329,6 +336,11 @@ fn main() -> anyhow::Result<()> {
     // F5 JPEG 隐写确定性提取
     if cli.f5 {
         return run_f5(&cli);
+    }
+
+    // F5 口令字典爆破
+    if cli.f5_crack {
+        return run_f5_crack(&cli);
     }
 
     // JPEG DCT 域隐写盲检测（F5/steghide）
@@ -935,11 +947,16 @@ fn run_wbstego_crack(cli: &Cli) -> anyhow::Result<()> {
     };
 
     let marker = String::from_utf8_lossy(&hit.ext);
+    let kind = if hit.algorithm == 0 {
+        "2.x/3.x legacy".to_string()
+    } else {
+        format!("4.x 算法 id={}", hit.algorithm)
+    };
     println!(
         "{}",
         format!(
-            "[+] wbStego 候选口令： password={:?}（算法 id={}，共尝试 {} 个候选）",
-            hit.password, hit.algorithm, hit.tried
+            "[+] wbStego 候选口令：password={:?}（{}，共尝试 {} 个候选）",
+            hit.password, kind, hit.tried
         )
         .bright_green()
     );
@@ -1081,6 +1098,77 @@ fn run_f5(cli: &Cli) -> anyhow::Result<()> {
         );
     } else {
         std::io::stdout().write_all(&payload.data)?;
+    }
+    Ok(())
+}
+
+/// F5 口令字典爆破（逐候选复用确定性提取，头部强校验 + 可打印复核）。
+fn run_f5_crack(cli: &Cli) -> anyhow::Result<()> {
+    let wordlist = cli
+        .wordlist
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("--f5-crack 模式必须提供 --wordlist <字典文件>"))?;
+    let raw = std::fs::read(&cli.input)?;
+    if raw.len() < 3 || !raw.starts_with(b"\xFF\xD8\xFF") {
+        anyhow::bail!("--f5-crack 仅支持 JPEG 输入（缺少 FF D8 FF 魔数）");
+    }
+
+    let candidates: Vec<String> = std::fs::read_to_string(wordlist)?
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    anyhow::ensure!(
+        !candidates.is_empty(),
+        "字典 {:?} 为空，无可尝试口令",
+        wordlist
+    );
+
+    let hit = f5crack::crack(&raw, &candidates)?;
+    let Some(hit) = hit else {
+        println!(
+            "[-] 字典耗尽（{} 个口令），未命中 F5 口令",
+            candidates.len()
+        );
+        return Ok(());
+    };
+
+    println!(
+        "{}",
+        format!(
+            "[+] F5 候选口令：password={:?}（k={}，消费系数={}，共尝试 {} 个候选）",
+            hit.password, hit.k, hit.used_coefficients, hit.tried
+        )
+        .bright_green()
+    );
+    let preview = hit
+        .data
+        .iter()
+        .take(200)
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect::<String>();
+    println!(
+        "{}",
+        format!("    载荷 {} 字节，明文预览: {preview}", hit.data.len()).bright_black()
+    );
+
+    if let Some(out_path) = &cli.f5_out {
+        std::fs::write(out_path, &hit.data)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节载荷写入 {}",
+                hit.data.len(),
+                out_path.display()
+            )
+            .bright_black()
+        );
     }
     Ok(())
 }

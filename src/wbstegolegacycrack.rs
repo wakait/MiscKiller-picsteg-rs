@@ -39,9 +39,6 @@
 //! - 4.x 块加密帧（`00 FF` 头）不属于本模块，[`crate::wbstego_legacy::decrypt_legacy`]
 //!   会直接报错，枚举时跳过该候选；帧类型预判可用 [`is_legacy_control_frame`]。
 
-// 模块当前仅由测试与后续主流程接线引用，保留 allow(dead_code) 避免警告噪音。
-#![allow(dead_code)]
-
 use crate::wbstego_legacy::decrypt_legacy;
 
 /// 强命中的正文可打印比例阈值（与 [`crate::wbstego`] 的 4.x 爆破判定一致）。

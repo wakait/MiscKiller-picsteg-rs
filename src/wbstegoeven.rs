@@ -1,6 +1,11 @@
 #![allow(dead_code)]
 //! wbStego4 “Distribute data evenly”（even 均匀散布）帧的确定性识别与逆散布还原。
 //!
+//! 主流程经 [`crate::wbstego::parse_frame`] 调用 [`looks_like_even_frame`] 与
+//! [`undistribute`]；[`distribute`]（正向散布）、[`bmp_avail_size`] 与
+//! [`recover_even_bmp`] 作为参考实现与测试/一站式辅助保留，故顶部保留
+//! `allow(dead_code)`。
+//!
 //! ## 背景与历史结论的修正
 //! 早期版本认为 even 帧“依赖 Delphi 浮点误差与随机填充，对样本不收敛”，并在
 //! [`crate::wbstego::parse_frame`] 中直接报错。本次对照官方 Delphi 源码
