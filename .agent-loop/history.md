@@ -470,3 +470,18 @@
 - **云端**: build-loop run `46230378433` 四平台 success；云端 Windows 产物 6 组复验（F5 爆破、legacy 爆破、even×2、加密 even 拦截、Blowfish 回归）全部符合预期
 - **合入 main**: `2841e66`（`merge --no-ff agent/integration3`）
 - **下一步行动**: 推送 main 并 watch ci.yml；清理三个 worktree 与临时字典/探针；备选：加密 even（先解密再逆散布）、发布 v0.3.2
+
+### Iteration #26 - 远程分支盘点整合与单 main 收敛（2026-11-29，已完成）
+- **背景**: 用户要求"分析并合并所有相应远程分支，最后只保留一个 main"。盘点 18 个远程 `agent/*` 分支，其中 15 个已完全合入 main（ahead=0）；3 个仍带独有提交，逐一分析
+- **三个待整合分支结论**:
+  - `agent/pass-crack`（base v0.2.0 前）：独有功能为位平面可视化 `src/bitplane.rs`（main 缺失），7 单测
+  - `agent/png-audit`：独有功能为 PNG 结构审计 `src/pngaudit.rs`（main 缺失），10 单测，依赖 `pngcrack::crc32_table`
+  - `agent/steghide-bmp`：BMP 能力已在 main（Iteration #16/#20 整合，94 处 BMP 代码 + 7 BMP 单测 + CLI 集成），该分支是落后的旧版重复，无独有价值
+- **整合方式**（分支基点过老，直接 merge 会与当前 main.rs 严重冲突，改用文件级移植 + 在当前 main 重新接线）:
+  - `git checkout <branch> -- src/bitplane.rs src/pngaudit.rs` 保留原始字节与 LF
+  - `pngcrack::crc32_table` 改 `pub(crate)`（最小可见性调整，pngaudit 自带 crc32_chunk）
+  - main.rs：新增 `mod bitplane/pngaudit`、CLI `--bitplanes/--bitplane-out/--bp-bits` 与 `--png-audit`、两个 run 函数；PNG 审计并入 `--analyze` 第 7 步（位图 total 6→7，BMP 跳过）
+  - 提交 `2d57fb4`（功能）+ `f84b2c7`（文档）
+- **验证**: 180 单测全过（+bitplane 7 +pngaudit 10）、clippy 零告警、fmt 干净；端到端 9 组——png-audit 检出 camouflage.png 的 IEND 后 874B 追加、干净 PNG 无异常、非 PNG 拦截；bitplanes 导出 24 张（RGB×8）与指定 2 张、缺目录/JPEG 拦截、导出 PNG 尺寸与原图一致（450x600）；analyze 第 7 步正确
+- **云端**: main CI run `46231611009` 六 job success
+- **分支收敛**: 内容级确认 bitplane.rs/pngaudit.rs 与来源分支逐字节一致、steghide BMP 已在 main 后，删除本地 18 个 agent 分支 + 本地 `master`，删除远程 18 个 agent 分支；`gh api` 复核远程仅存 `main`，worktree 仅余主仓库，main 与 origin 同步
