@@ -39,7 +39,7 @@ echo  [15] F5 password dictionary crack
 echo  [16] steghide password dictionary crack
 echo  [17] steghide full extraction (known password)
 echo  [18] JPEG DCT-domain blind detection (F5/steghide heuristic)
-echo  [19] stegpy payload extract (PNG/BMP/JPEG, optional password)
+echo  [19] stegpy payload extract (PNG/BMP/JPEG/GIF/WebP/WAV, optional password)
 echo   [0] Exit
 echo ============================================================
 set /p choice=Enter option number and press Enter:

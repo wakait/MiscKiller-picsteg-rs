@@ -27,7 +27,7 @@
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
 | wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破、even 均匀散布帧逆散布（含加密 even） |
 | F5 载荷提取/爆破 | F5 | 复刻 Java 参考实现的洗牌置换、矩阵编码与 shrinkage，按口令确定性提取 JPEG 载荷，并支持口令字典爆破 |
-| stegpy 载荷提取 | stegpy | 复刻官方 0.2.0 的 `stegv3` 帧与 1/2/4 位交错 LSB，支持 PNG/BMP/JPEG 与 Fernet 口令解密 |
+| stegpy 载荷提取 | stegpy | 复刻官方 0.2.0 的 `stegv3` 帧与 1/2/4 位交错 LSB，支持 PNG/BMP/JPEG/GIF/WebP/WAV 与 Fernet 口令解密 |
 | Camouflage 隐藏文件还原 | Camouflage | 解析 PNG IEND 之后的附加数据，内置官方密钥流，还原隐藏文件、文件名、版本与口令 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
 | 压缩数据识别 | zsteg | 自动识别 zlib 压缩流并尝试解压 |
@@ -345,13 +345,16 @@ misc_killer_picsteg_rs --f5-crack --wordlist 字典.txt --f5-out payload.bin 隐
 
 > **能力边界**：F5 提取是确定性的，但需要正确口令；口令错误时头部长度字段通常直接越界，工具会报"系数耗尽/长度异常"。`--f5-crack` 据此对字典逐候选尝试——错误口令的提取错误被吞掉继续，结构上通过头部强校验后再做一次可打印复核以防碰撞，全部失败则报告未命中（退出码 0）。该判定依赖文本类载荷的可打印性，纯二进制载荷的爆破可能漏报。若需先研判是否存在 DCT 域隐写，可配合 `--jpeg-stego` 盲检测。
 
-## stegpy 载荷提取（PNG/BMP/JPEG）
+## stegpy 载荷提取（PNG/BMP/JPEG/GIF/WebP/WAV）
 
 stegpy（7thSamurai/stegpy）是一款基于 LSB 与 JPEG DCT 的隐写工具。本工具对照其官方 0.2.0 源码逐字节复刻，支持明文与口令加密两类载荷：
 
 - **明文帧**：`stegv3`（6B）+ 4B 大端 payload 长度 + 1B 文件名字节数 + 文件名（UTF-8，可空）+ payload。
 - **像素通路（PNG/BMP）**：官方把图像按 `PIL.convert("RGB")` 展平，每个宿主字节低 `bits` 位承载数据（1/2/4，默认 2）；首字节 bit4/bit5 记录位深，工具自动识别。消息按 `host[i::divisor]` 交错写入，提取时按同一规则逆推。
 - **JPEG 通路**：读取 Y/Cb/Cr 量化 DCT 块，按「分量 → 块行 → 块列 → 块内 zigzag 1..63」遍历交流系数；首个交流系数记录位深，其余系数低 `bits` 位承载消息。
+- **GIF 通路**：官方把每帧解码为调色板索引（而非 RGB），按「帧 → 行 → 列」展平后走同一套 LSB 规则，并在读取前把重复颜色的索引归一化到首次出现位置；工具复刻索引解码、帧合成与调色板去重。
+- **WebP 通路**：官方按 `Image.open(...).convert("RGB")` 展平，语义与 PNG 像素通路一致；工具用纯 Rust 解码器还原 RGB。
+- **WAV 通路**：官方固定把文件前 10000 字节当作头部，其余字节为承载区，按像素通路同一规则嵌入；工具跳过前 10000 字节后逆推。
 - **加密载荷**：`salt(16B) + Fernet token`。密钥由 PBKDF2-HMAC-SHA256(口令, salt, 100000 次) 派生 32 字节；Fernet 前半为 HMAC-SHA256 签名键、后半为 AES-128-CBC 密钥。
 
 ```bash
@@ -360,6 +363,11 @@ misc_killer_picsteg_rs --stegpy 隐写.png
 
 # 加密载荷：提供口令
 misc_killer_picsteg_rs --stegpy --stegpy-password ctf123 --stegpy-out payload.bin 隐写.jpg
+
+# GIF / WebP / WAV 同样按魔数自动分派
+misc_killer_picsteg_rs --stegpy 隐写.gif
+misc_killer_picsteg_rs --stegpy 隐写.webp
+misc_killer_picsteg_rs --stegpy 隐写.wav
 ```
 
 输出示例：
@@ -370,7 +378,7 @@ misc_killer_picsteg_rs --stegpy --stegpy-password ctf123 --stegpy-out payload.bi
 [i] 已将 30 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：当前支持 PNG/BMP 像素通路与 JPEG DCT 通路，GIF/WebP/音频通路待后续；加密载荷必须提供正确口令，错误口令会被 Fernet 的 HMAC 拒绝。调色板/灰度图依赖解码器展开为 RGB，与 PIL 的极端模式可能存在差异。**OpenPuff 暂不支持**：其隐写编码层闭源，公开资料仅含加密/置乱库（libObfuscate）与载体格式列表，缺少可验证的提取规范与样本口令，本工具不提供无法验证的"猜测式"支持。
+> **能力边界**：支持 PNG/BMP 像素通路、JPEG DCT 通路、GIF 索引通路、WebP 像素通路与 WAV 音频通路。GIF 若使用逐帧局部调色板，官方会转 RGB 后走 PIL 中位切分量化，该路径依赖 Pillow 内部实现、本工具不复制，会明确报错而非给出错误结果；官方保存的 WebP 为无损格式（有损 WebP 会破坏低比特，无法提取属预期）。WAV 严格按官方约定跳过前 10000 字节，短于该长度的文件无承载区。加密载荷必须提供正确口令，错误口令会被 Fernet 的 HMAC 拒绝。调色板/灰度图依赖解码器展开为 RGB，与 PIL 的极端模式可能存在差异。**OpenPuff 暂不支持**：其隐写编码层闭源，公开资料仅含加密/置乱库（libObfuscate）与载体格式列表，缺少可验证的提取规范与样本口令，本工具不提供无法验证的"猜测式"支持。
 
 ## JPEG DCT 域隐写分析
 
@@ -484,7 +492,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--f5-crack` | 启用 F5 口令字典爆破（配合 `--wordlist`，仅 JPEG；命中后可用 `--f5-out` 写出） |
 | `--f5-password <口令>` | F5 提取口令，缺省为参考实现默认值 `abc123` |
 | `--f5-out <路径>` | 将 F5 提取/爆破出的载荷写入该路径；缺省时打印到 stdout |
-| `--stegpy` | 启用 stegpy 载荷提取（PNG/BMP 像素通路 + JPEG DCT 通路，自动识别 1/2/4 位） |
+| `--stegpy` | 启用 stegpy 载荷提取（PNG/BMP 像素、JPEG DCT、GIF 索引、WebP、WAV，自动识别 1/2/4 位） |
 | `--stegpy-password <口令>` | stegpy 加密载荷解密口令（配合 `--stegpy`） |
 | `--stegpy-out <路径>` | 将 stegpy 提取的隐藏文件写入该路径；缺省时打印到 stdout |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
@@ -502,6 +510,9 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **PNG**：完整支持 LSB 分析、LSB 卡方攻击、位平面可视化、PNG 结构完整性审计、文本块元数据、IHDR 爆破、文件雕刻、Camouflage 隐藏文件还原、stegpy 载荷提取，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
 - **BMP**：完整支持 LSB 分析、LSB 卡方攻击、位平面可视化、stegpy 载荷提取，以及 wbStego 载荷提取（含 4.x 块加密、2.x/3.x legacy 解密/爆破与 even 逆散布）
 - **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、F5 确定性提取与口令字典爆破、stegpy 载荷提取（含加密）、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
+- **GIF**：支持 stegpy 载荷提取（调色板索引通路，含多帧跨帧载荷；逐帧局部调色板载体不支持）
+- **WebP**：支持 stegpy 载荷提取（无损 WebP 的 RGB 像素通路）
+- **WAV**：支持 stegpy 载荷提取（音频通路，按官方约定跳过前 10000 字节头部）
 
 ## 工作原理简述
 
@@ -517,7 +528,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **F5 提取**：按口令派生 Java SecureRandom 做 Fisher-Yates 洗牌，以 MCU 交错顺序遍历非零 AC 系数，跳过 DC 与 0 值；先用 32 比特头读出矩阵参数 k 与载荷长度并去除伪随机填充，再按每 `2^k-1` 个系数解出 k 比特，完成矩阵解码。
 - **F5 字典爆破**：逐候选口令复用 F5 提取；错误口令会使头部长度越界或 k 非法而报错，这些候选被跳过，结构通过后再做载荷可打印复核，命中即返回并记录尝试次数。
 - **even 逆散布**：读内层长度 `inner` 与载体容量 `avail`，算 `spacing=avail/(inner+5)-1`；内层 3 字节长度前缀原样保留，对其余字节用 `error` 浮点累加（`error<1` 保留并加 spacing，否则减 1 跳过填充），全程不依赖随机填充内容即可还原原始帧。
-- **stegpy 提取**：PNG/BMP 按 RGB 展平后从首字节 bit4/bit5 读位深，按 `host[i::divisor]` 交错规则逆推消息；JPEG 读取 Y/Cb/Cr 量化 DCT 块，遍历 AC 系数（首系数存位深）；可选 `salt + Fernet` 解密（PBKDF2-HMAC-SHA256 10 万次派生密钥，HMAC 校验后 AES-128-CBC 解密）。
+- **stegpy 提取**：PNG/BMP 按 RGB 展平后从首字节 bit4/bit5 读位深，按 `host[i::divisor]` 交错规则逆推消息；JPEG 读取 Y/Cb/Cr 量化 DCT 块，遍历 AC 系数（首系数存位深）；GIF 按调色板索引逐帧解码并复刻透明/处置合成，再把重复颜色索引归一化；WebP 解码为 RGB；WAV 跳过前 10000 字节头部；可选 `salt + Fernet` 解密（PBKDF2-HMAC-SHA256 10 万次派生密钥，HMAC 校验后 AES-128-CBC 解密）。
 - **Camouflage 还原**：从 PNG 尾部固定偏移读出附加数据起点与密文长度，用内置周期性密钥流做循环 XOR 还原隐藏文件；版本、口令、文件名三个文本字段按「先 0x20 截断、再密钥流前缀 XOR」还原。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 

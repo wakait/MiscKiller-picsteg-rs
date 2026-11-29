@@ -51,6 +51,9 @@
            stegpy 提取（像素通路，1/2/4 位自动识别）
   JPEG：   JSteg 提取、F5 提取/爆破、steghide 提取/爆破、DCT 盲检测、
            stegpy 提取（DCT 交流系数通路）
+  GIF/WebP/WAV：
+           stegpy 提取（GIF 调色板索引通路、WebP 像素通路、
+           WAV 音频通路，均自动识别位深）
   说明：OpenPuff 目前暂不支持（其隐写编码层闭源、无公开提取规范，
         无法做可验证的实现），详见 README。
 
