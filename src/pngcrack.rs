@@ -14,7 +14,8 @@ pub struct IhdrGuess {
 }
 
 // 标准 CRC32（IEEE 802.3，与 PNG/zlib 一致），查表实现避免额外依赖
-fn crc32_table() -> [u32; 256] {
+// pub(crate)：pngaudit 模块复用同一张表做逐块 CRC 校验
+pub(crate) fn crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut n = 0;
     while n < 256 {
