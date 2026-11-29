@@ -443,3 +443,17 @@
 - **云端**: build-loop run `46225357105` 四平台（windows-msvc / linux-musl / macos-x86_64 / macos-aarch64）全部 success、`annotations=0`；下载云端 Windows 产物复验五组：Camouflage 两样本、F5、legacy mix、4.x Blowfish 加密帧回归，输出与本地逐字一致
 - **合入 main**: `4341ba9`（`merge --no-ff agent/integration2`），工作区干净
 - **下一步行动**: 推送 main 并 watch ci.yml；清理三个 worktree 与 `.local-logs/cloud` 临时产物；备选后续：even 帧逆散布、发布 v0.3.1
+
+### Iteration #25 - v0.3.1 发布与 Phase 3 三任务并行派发（2026-11-29，进行中）
+- **Phase 2 测试报告**: `193ec57` 新增 `Phase2-测试报告.md`（161 测试、四平台与 CI 证据、缺陷与已知限制、复现命令），main CI run `46226221378` 六 job success
+- **v0.3.1 发布**:
+  - `443128c` Cargo.toml/Cargo.lock 0.3.0→0.3.1，附注标签 `v0.3.1`
+  - release run `46226653147`：四平台构建 + 创建发布全 success，8 资产（4 二进制 + 4 sha256），非 draft/prerelease
+  - 核验：Windows 产物本地 SHA256 `ded13662bc91d021ed273ce6902198cc399021b2fa44ce616a4b2ff5571bab10` 与发布页 sidecar 逐字一致；`--version`=0.3.1；F5 样本冒烟正常
+- **Phase 3 定位**：沿用本项目历史定义——「口令爆破优先，让加密样本可字典攻击出明文」。盘点缺口：OpenStego/steghide/wbStego4.x 爆破已完成，Camouflage 为静态密钥不适用；**F5 与 wbStego 2.x/3.x legacy 两条通路尚未接入字典爆破**；even 逆散布为历史悬而未决项
+- **用户选定四事项**：F5 字典爆破、wbStego legacy 字典爆破、even 逆散布攻坚、先发 v0.3.1（发布已完成）
+- **三 worktree 派发**（均基于 main `443128c`，文件级零冲突，子代理只新建模块、禁改 main.rs/README/Cargo.toml/history/tests，CLI 接线由主流程统一）:
+  - `wt-f5crack` / `agent/f5-crack`：新建 `src/f5crack.rs`，逐候选复用 `f5::extract`，以头部长度越界等强校验判定
+  - `wt-legacycrack` / `agent/wbstego-legacy-crack`：新建 `src/wbstegolegacycrack.rs`，逐候选 `decrypt_legacy` + 扩展名标记/可打印比例启发式；`wbsteg_enc_pass_pass.bmp` 只断言不伪造命中
+  - `wt-even` / `agent/wbstego-even`：新建 `src/wbstegoeven.rs`，攻坚 even 逆散布。新发现：官方 `DataFile.pas` 的 `Undistribute` 选择保留位置时**不读随机字节**，仅靠 `spacing=AvailSize/(size+5)-1` 与 error 浮点累加，历史"不收敛"或源于 AvailSize/起点/双层 PrependSize 偏差，值得重攻；允许失败但须确定性结论、严禁伪造
+- **状态**: 三个子代理后台运行中，待回收后独立验证（不采信自述）→ 集成分支统一接线 → precheck → build-loop 四平台 → 端到端 → 合 main
