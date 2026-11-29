@@ -418,7 +418,7 @@
 - **云端**: build-loop run `46219663825` 四平台 success、`annotations=0`；云端 Windows 产物复验 Rijndael 样本 3 候选命中 `1`（强命中）、Blowfish 字典未命中路径正确
 - **下一步行动**: 合并 `agent/wbstego-crack` 到 main；后续可选：2.x/3.x 遗留格式、GATE 隔离 VM 动态证据、发布 v0.3.1
 
-### Iteration #23 - 三任务并行的第二轮多 agent 推进（2026-11-29，进行中）
+### Iteration #23 - 三任务并行的第二轮多 agent 推进（2026-11-29，已完成）
 - **背景**: 用户再次要求“派发多个 agent 同时推进”。从 main `edec2cd` 切三个独立 worktree，任务全部为**新建独立模块**，文件级零冲突；三个子代理均被要求只提交新模块 + 模块内测试，不改 `src/main.rs`/`README.md`/`Cargo.toml`/本历史文件，CLI 接线由主流程在合并后统一完成
 - **并行任务**:
   - `agent/wbstego-legacy`（worktree `wt-legacy`）：wbStego 2.x/3.x control-byte/mix 遗留帧解密，新建 `src/wbstego_legacy.rs`；依据官方 `EncryptedDataFile.pas`（Crypt/Unmix/ExtractPassword）与 `MLKBBSGenerator.pas`，需复刻 Delphi 32 位有符号整数溢出、银行家舍入等语义；验证样本 `wbsteg_enc_pass_pass.bmp`（0x80/pass）、`wbsteg_mix_pass_1.bmp`（0x40/1）等
@@ -426,4 +426,20 @@
   - `agent/f5-extract`（worktree `wt-f5`）：F5 JPEG 隐写确定性提取，新建 `src/f5.rs`；矩阵编码 + shrinkage + permutation，需以 Andreas Westfeld 参考实现为准；验证样本 `samples/f5_embedded.jpg`
 - **质量门禁**: 每个子代理须在各自 worktree 跑 `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test` / `cargo build --profile dev-release` 全绿后提交推送各自分支
 - **主流程约定**: 不重复子代理工作、不预改 `main.rs`；待三方完成后逐个独立验证（云端 CI + 真实样本端到端），再统一接线 `--wbstego-legacy` / `--camouflage` / `--f5` 并合并 main
-- **状态**: 三个子代理后台运行中，尚无提交
+- **状态**: 三个子代理全部完成并推送，整合与验证见 Iteration #24
+
+### Iteration #24 - 三模块统一接线、四平台验证与合入 main（2026-11-29）
+- **三代理交付**（均基于 `edec2cd`，文件级零冲突）:
+  - `agent/camouflage-extract` `0d1bc96`：`src/camouflage.rs` 372 行 + `src/camouflage_key.bin` 1,000,004 B（官方密钥流一个完整周期），6 单测；Python 独立交叉验证复现 `secret.txt` / `SuperSecretMessage\n` / `v1.2.1` / 口令字段
+  - `agent/f5-extract` `0dee5eb`：`src/f5.rs` 467 行，6 单测；真实样本 `ctf123` 输出 `k=7 used=5493 len=37`，载荷 `F5_SECRET_PAYLOAD_2026_CTF_FLAG_DATA\n`，与 Java 参考 `(1,127,7)` 一致
+  - `agent/wbstego-legacy` `0a5f4b7`：`src/wbstego_legacy.rs` 706 行，8 单测；3 个 mix 真实样本（口令 1/foobar/pass）均解出 `txt`+`SuperSecretMessage\n`
+- **关键实证**: `wbsteg_enc_pass_pass.bmp` 按 32 位回绕与 FPC 64 位提升两种 MLKBBS 语义均不可读；反推若明文为 `txtSuperSecretMessage\n`，密钥流尾部 13 字节恒为 `0x41`，任何 BBS 变体不可能产生 → 该样本非 4.3open MLKBBS 生成（疑似更早版本）。工具对其照实解析、不伪造明文断言，README 已如实标注
+- **统一接线**（`agent/integration2`，基于本地 main `c7d81b5`）:
+  - 依次 `--no-ff` 合并三方：`daf6be9` / `9dd26c9` / `577d4e1`
+  - `dd7d31a`：`main.rs` 新增 `--camouflage`/`--camouflage-out`/`--f5`/`--f5-password`/`--f5-out` 与 `run_camouflage`/`run_f5`；`wbstego.rs` control-byte 分支改调 `crate::wbstego_legacy::decrypt_legacy`（无口令时提示 `--wbstego-password`）
+  - `7877c63`：README 增补 Camouflage/F5 章节、参数表、格式支持、原理简述，并更新 wbStego legacy 说明
+- **本地 precheck**: `cargo fmt --check`、`clippy --all-targets -- -D warnings`、全量单测（含三模块 20 个新测试 + 23 个 CLI 集成）、`cargo build --profile dev-release` 全绿
+- **本地端到端**: `--camouflage` 两个样本（无口令/口令 password）均还原 19 字节 `SuperSecretMessage\n`；`--f5 --f5-password ctf123` 还原 37 字节；`--wbstego-extract --wbstego-password 1/foobar` 均得 `txt`+正文；legacy 加密样本照实输出乱码、不报假阳性
+- **云端**: build-loop run `46225357105` 四平台（windows-msvc / linux-musl / macos-x86_64 / macos-aarch64）全部 success、`annotations=0`；下载云端 Windows 产物复验五组：Camouflage 两样本、F5、legacy mix、4.x Blowfish 加密帧回归，输出与本地逐字一致
+- **合入 main**: `4341ba9`（`merge --no-ff agent/integration2`），工作区干净
+- **下一步行动**: 推送 main 并 watch ci.yml；清理三个 worktree 与 `.local-logs/cloud` 临时产物；备选后续：even 帧逆散布、发布 v0.3.1
