@@ -527,3 +527,19 @@
 - **端到端**: mix even（口令 1）与 Rijndael even（口令 pass）均正确解出 19 字节；缺口令提示准确；无加密 even、普通 4.x/legacy/无加密帧回归全部正常；已知不兼容样本 `wbsteg_mixenc_pass_pass_even.bmp` 照实输出不可读字节、不崩溃、不伪造
 - **质量**: fmt / clippy `-D warnings` / 182 单测 + 15+8 集成全过；main CI run `46257817725` 六 job success
 - **下一步行动**: 备选 stegpy/OpenPuff 等新格式、加密 even 字典爆破（需逐候选逆散布+解密，成本较高）、发布 v0.3.4
+
+### Iteration #30 - stegpy 格式支持与 OpenPuff 边界确认（2026-11-29，已完成）
+- **目标**: 用户指令"开始支持 stegpy/OpenPuff 新格式"，Phase 4 首批
+- **格式来源**: 从 PyPI 下载官方 stegpy 0.2.0 wheel 解包读源码（`stegpy/lsb.py`、`stegpy/crypt.py`），实现依据源码而非记忆
+- **stegpy 实现**（`5565b1d`，`src/stegpy.rs` 新建）:
+  - 明文帧：`stegv3`(6B) + 4B 大端长度 + 1B 文件名长度 + 文件名(UTF-8，可空) + payload
+  - 像素通路：PNG/BMP 按 `PIL.convert("RGB")` 展平；首字节 bit4/bit5 解码 `bits=1/2/4`；按 `host[i::divisor]` 交错逆推；宿主长度不整除 divisor 时用取模复刻 numpy.resize 循环复制
+  - JPEG 通路：`libjpeg-turbo-rs` 读 Y/Cb/Cr 量化 DCT 块（zigzag 序），按「分量→块行→块列→块内 1..63」遍历 AC；首 AC 以 mod4 余数记录位深（0→1、1→2、2→4），其余低 bits 位承载
+  - 加密通路：`salt(16B) + Fernet token`；PBKDF2-HMAC-SHA256 100000 次派生 32B；HMAC-SHA256 验签 + AES-128-CBC 解密；token 边界先试合法字符连续段全长，再回退官方长度序列（上限 4096 候选防 DoS）
+  - CLI：`--stegpy` / `--stegpy-password` / `--stegpy-out`，按魔数分派 PNG/BMP/JPEG
+- **样本**（`samples/stegpy/` 7 个，均官方 stegpy 生成并用官方 `read_message` 读回校验）: PNG 明文/加密/bits4/带文件名 4 个，JPEG 明文/加密/bits4 3 个
+- **测试**: 新增 12 个 stegpy 单测（含真实样本逐字节断言、错误口令、缺口令提示、非 stegpy、b64url 向量、token 边界）；**194 单测 + 15 + 8 集成全过**，fmt/clippy `-D warnings` 零告警
+- **文档/分发**（`f091d11`）: README 新增 stegpy 章节、功能表、参数表、格式支持与原理简述；`dist/windows/功能菜单.bat` 新增 [19] stegpy 提取（可选口令），`使用说明.txt` 同步编号与能力
+- **OpenPuff 结论**: 闭源 freeware；公开仅 libObfuscate（LGPL v3，加密/置乱 C 库），隐写编码层（载体位选择、自适应非线性编码、3 口令多层混淆、CSPRNG 洗牌）无公开规范，且无可用样本+口令。不伪造无法验证的提取，README 明确标注"暂不支持"及原因
+- **云端**: main CI run `46260192846` 六 job success
+- **下一步行动**: stegpy GIF/WebP/音频通路（官方支持但暂未覆盖）；OpenPuff 需官方工具生成带口令样本或公开编码规范后再评估；备选发布 v0.3.4
