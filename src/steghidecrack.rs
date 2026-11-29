@@ -15,9 +15,11 @@
 //! 与 [`crate::jsteg`] 的关键差异：JSteg 跳过 DC 且跳过 0/1/-1；steghide **不跳过
 //! DC、不跳过 ±1，只跳过 0**，故本模块独立构建嵌入值数组。
 //!
-//! 能力边界（Phase 1）：仅支持 JPEG、仅还原口令、不产出明文；magic 为 24-bit 概率
-//! 校验，存在理论假阳性（约 2^-24），可用 `steghide info -p` 复核。完整明文提取
-//! （Selector 图论匹配 + AES-CBC + zlib）属后续 Phase 2。
+//! 口令爆破先用 24-bit magic 快速判负，命中后再由 [`extract_steghide`] 做完整提取复核，
+//! 避免 RNG 碰撞导致的假阳性。完整提取复现 Selector 置换、EmbData 头部、AES-256-CBC
+//! 解密、可选 zlib 解压与 mhash CRC32 校验；仅支持 JPEG，解压声明上限为 64 MiB。
+//! 未加密载体仅依赖折叠后的 32-bit seed：有 CRC32 时只能确认 seed 等价候选，
+//! 不能证明字典中的原始口令唯一；无 CRC32 时连 seed 等价性也无法证明。
 
 use libjpeg_turbo_rs::read_coefficients;
 use md5::compute as md5_compute;
@@ -55,6 +57,7 @@ const N_BITS_N_PLAIN: usize = 32;
 const N_BITS_N_UNCOMPRESSED: usize = 32;
 const N_BITS_CRC32: usize = 32;
 const AES_BLOCK_BYTES: usize = 16;
+const MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// 标准 JPEG zigzag 扫描表：库给出的块按 zigzag 序排列，`block[k]` 对应自然序
 /// （行优先）位置 `ZIGZAG[k]`。steghide/libjpeg 处理的是自然序块，故需据此映射回去。
@@ -64,13 +67,17 @@ const ZIGZAG: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// 爆破成功结果（Phase 1 仅含口令，不含明文）。
+/// 口令爆破命中结果；完整明文由 [`extract_steghide`] 另行提取。
 #[derive(Debug, Clone)]
 pub struct SteghideHit {
-    /// 命中的口令
+    /// 通过完整提取复核的候选口令
     pub password: String,
     /// 命中前累计尝试的候选口令数
     pub tried: u64,
+    /// 载体未加密
+    pub unencrypted: bool,
+    /// 载体是否提供 CRC32 校验值
+    pub has_checksum: bool,
 }
 
 /// 把 16 字节 MD5 摘要按 4 个**小端** u32 异或折叠为 PRNG seed。
@@ -187,8 +194,8 @@ fn try_passphrase(passphrase: &[u8], embedded: &[u8]) -> bool {
 
 /// steghide 字典爆破入口：读取 JPEG、构建嵌入值数组、逐行尝试字典口令。
 ///
-/// 首个通过 magic 校验的口令即返回（与 OpenStego 爆破行为一致）；字典耗尽未命中
-/// 返回 `Ok(None)`。
+/// magic 校验命中后必须通过提取复核；加密或带 CRC32 的载体可排除采样碰撞，
+/// 未加密且无 CRC32 的载体只能确认结构解析成功。
 pub fn crack_steghide(jpeg_path: &Path, wordlist: &Path) -> anyhow::Result<Option<SteghideHit>> {
     let raw =
         fs::read(jpeg_path).map_err(|e| anyhow::anyhow!("无法读取图片 {:?}: {e}", jpeg_path))?;
@@ -217,10 +224,25 @@ pub fn crack_steghide(jpeg_path: &Path, wordlist: &Path) -> anyhow::Result<Optio
         tried += 1;
 
         if try_passphrase(password.as_bytes(), &embedded) {
-            println!("[+] 命中！共尝试 {tried} 个密码");
+            let Ok(extracted) = extract_steghide(jpeg_path, password) else {
+                continue;
+            };
+            if extracted.has_checksum && !extracted.checksum_ok {
+                continue;
+            }
+            let verification = if extracted.encrypted {
+                "候选通过加密载荷完整提取复核"
+            } else if extracted.has_checksum {
+                "候选通过 CRC 完整提取复核"
+            } else {
+                "候选仅通过结构解析复核（无加密、无校验和）"
+            };
+            println!("[+] {verification}！共尝试 {tried} 个密码");
             return Ok(Some(SteghideHit {
                 password: password.to_string(),
                 tried,
+                unencrypted: !extracted.encrypted,
+                has_checksum: extracted.has_checksum,
             }));
         }
 
@@ -242,10 +264,14 @@ pub struct SteghideExtract {
     pub data: Vec<u8>,
     /// 嵌入时记录的原始文件名（已剥离目录）
     pub filename: String,
+    /// 是否记录了 CRC32 校验值
+    pub has_checksum: bool,
     /// CRC32 校验是否通过（无校验时为 true）
     pub checksum_ok: bool,
     /// 是否使用了压缩
     pub compressed: bool,
+    /// 是否使用了加密
+    pub encrypted: bool,
 }
 
 /// steghide Selector：由口令 seed 驱动的"随机组合的随机置换"（移植 Selector.cc）。
@@ -373,6 +399,15 @@ fn pack_bits_le(bits: &[u8]) -> Vec<u8> {
     out
 }
 
+fn pack_byte_range_le(bytes: &[u8], start: usize, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len.div_ceil(8)];
+    for i in 0..len {
+        let bit = start + i;
+        out[i / 8] |= ((bytes[bit / 8] >> (bit % 8)) & 1) << (i % 8);
+    }
+    out
+}
+
 /// mhash KEYGEN_MCRYPT（无 salt，MD5）密钥派生：
 /// `key = MD5(pw) || MD5(pw || MD5(pw))`，mcrypt rijndael-128 取 32 字节 => AES-256。
 fn derive_key(passphrase: &[u8]) -> [u8; 32] {
@@ -446,7 +481,7 @@ fn extract_bitstream(embedded: &[u8], passphrase: &[u8]) -> Vec<u8> {
             ev = (ev + embedded[sample_pos] as u32) % EMB_VALUE_MODULUS;
             sv_idx += 1;
         }
-        bits.push(ev as u8);
+        bits.push((ev as u8) & 1);
     }
     bits
 }
@@ -455,13 +490,27 @@ fn extract_bitstream(embedded: &[u8], passphrase: &[u8]) -> Vec<u8> {
 /// checksum/CRC → 文件名('\\0' 结尾) → 数据 的顺序读取。
 /// `n_payload_bits` 为有效 bit 数（尾部可能有填充 bit）。
 fn parse_plain_payload(
-    payload_bits: &[u8],
+    payload: &[u8],
+    bit_offset: usize,
     n_payload_bits: usize,
     compressed: bool,
 ) -> anyhow::Result<SteghideExtract> {
-    let payload_bytes = pack_bits_le(&payload_bits[..n_payload_bits.min(payload_bits.len())]);
-    let rd = BitReader::new(&payload_bytes);
-    let mut pos = 0usize;
+    let Some(available_bits) = payload
+        .len()
+        .checked_mul(8)
+        .and_then(|len| len.checked_sub(bit_offset))
+    else {
+        anyhow::bail!("明文长度异常：位偏移越界");
+    };
+    if n_payload_bits == 0 {
+        anyhow::bail!("明文长度异常：缺少 checksum 标志");
+    }
+    if n_payload_bits > available_bits {
+        anyhow::bail!("明文长度异常：payload 不完整");
+    }
+    let payload_end = bit_offset + n_payload_bits;
+    let rd = BitReader::new(payload);
+    let mut pos = bit_offset;
 
     let has_checksum = rd.bit(pos) == 1;
     pos += 1;
@@ -469,6 +518,9 @@ fn parse_plain_payload(
     let mut checksum_ok = true;
     let mut stored_crc: Option<u32> = None;
     if has_checksum {
+        if pos + N_BITS_CRC32 > payload_end {
+            anyhow::bail!("明文长度异常：CRC32 字段不完整");
+        }
         stored_crc = Some(rd.value(pos, N_BITS_CRC32));
         pos += N_BITS_CRC32;
     }
@@ -476,7 +528,7 @@ fn parse_plain_payload(
     // 文件名：以 8-bit 0 结尾
     let mut filename = Vec::new();
     loop {
-        if pos + 8 > n_payload_bits {
+        if pos + 8 > payload_end {
             anyhow::bail!("明文长度异常：文件名未正常结束（口令错误或数据损坏）");
         }
         let c = rd.value(pos, 8) as u8;
@@ -489,11 +541,14 @@ fn parse_plain_payload(
     let filename = String::from_utf8_lossy(&filename).into_owned();
 
     // 数据：剩余整字节
-    if !(n_payload_bits - pos).is_multiple_of(8) {
-        anyhow::bail!("嵌入数据长度非法（非字节对齐）");
+    if !(payload_end - pos).is_multiple_of(8) {
+        anyhow::bail!(
+            "嵌入数据长度非法（非字节对齐）：剩余 {} bit",
+            payload_end - pos
+        );
     }
     let mut data = Vec::new();
-    while pos + 8 <= n_payload_bits {
+    while pos + 8 <= payload_end {
         data.push(rd.value(pos, 8) as u8);
         pos += 8;
     }
@@ -505,9 +560,101 @@ fn parse_plain_payload(
     Ok(SteghideExtract {
         data,
         filename,
+        has_checksum,
         checksum_ok,
         compressed,
+        encrypted: false,
     })
+}
+
+fn validate_uncompressed_bits(n_uncompressed_bits: usize) -> anyhow::Result<()> {
+    if n_uncompressed_bits == 0 || n_uncompressed_bits > MAX_UNCOMPRESSED_BYTES * 8 {
+        anyhow::bail!("解压长度超出安全上限（最大 {MAX_UNCOMPRESSED_BYTES} 字节）");
+    }
+    Ok(())
+}
+
+fn decompress_zlib_limited(
+    compressed: &[u8],
+    n_uncompressed_bits: usize,
+) -> anyhow::Result<Vec<u8>> {
+    validate_uncompressed_bits(n_uncompressed_bits)?;
+    let declared_bytes = n_uncompressed_bits.div_ceil(8);
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut uncompressed = Vec::new();
+    decoder
+        .by_ref()
+        .take((declared_bytes + 1) as u64)
+        .read_to_end(&mut uncompressed)
+        .map_err(|e| anyhow::anyhow!("zlib 解压失败（口令错误或数据损坏）：{e}"))?;
+    if uncompressed.len() != declared_bytes || uncompressed.len() * 8 < n_uncompressed_bits {
+        anyhow::bail!(
+            "解压长度异常：期望 {n_uncompressed_bits} bit，实际 {} bit",
+            uncompressed.len() * 8
+        );
+    }
+    Ok(uncompressed)
+}
+
+fn parse_compressed_plain(
+    compressed: &[u8],
+    n_uncompressed_bits: usize,
+) -> anyhow::Result<SteghideExtract> {
+    let uncompressed = decompress_zlib_limited(compressed, n_uncompressed_bits)?;
+    parse_plain_payload(&uncompressed, 0, n_uncompressed_bits, true)
+}
+
+fn parse_plain_bits(
+    bits: &[u8],
+    start: usize,
+    n_plain_bits: usize,
+) -> anyhow::Result<SteghideExtract> {
+    if n_plain_bits == 0 || start >= bits.len() {
+        anyhow::bail!("明文长度异常：缺少 compression 标志");
+    }
+    let end = start
+        .checked_add(n_plain_bits)
+        .ok_or_else(|| anyhow::anyhow!("明文长度异常：溢出"))?;
+    if end > bits.len() {
+        anyhow::bail!("载体过短，明文区不完整");
+    }
+    let plain = pack_bits_le(&bits[start..end]);
+    parse_plain_bytes(&plain, n_plain_bits)
+}
+
+fn parse_plain_bytes(bytes: &[u8], n_plain_bits: usize) -> anyhow::Result<SteghideExtract> {
+    if n_plain_bits == 0 || n_plain_bits > bytes.len() * 8 {
+        anyhow::bail!("明文长度异常：解密结果不完整");
+    }
+    let rd = BitReader::new(bytes);
+    if rd.bit(0) == 0 {
+        return parse_plain_payload(bytes, 1, n_plain_bits - 1, false);
+    }
+    if n_plain_bits < 1 + N_BITS_N_UNCOMPRESSED {
+        anyhow::bail!("压缩明文头部不完整");
+    }
+    let n_uncompressed_bits = rd.value(1, N_BITS_N_UNCOMPRESSED) as usize;
+    let compressed = pack_byte_range_le(
+        bytes,
+        1 + N_BITS_N_UNCOMPRESSED,
+        n_plain_bits - 1 - N_BITS_N_UNCOMPRESSED,
+    );
+    parse_compressed_plain(&compressed, n_uncompressed_bits)
+}
+
+fn consume_format_version(bits: &[u8], start: usize) -> anyhow::Result<usize> {
+    let mut p = start;
+    while p < bits.len() && bits[p] == 1 {
+        p += 1;
+    }
+    if p == bits.len() {
+        anyhow::bail!("载体过短，格式版本缺少结束位");
+    }
+    let version = p - start;
+    if version != 0 {
+        anyhow::bail!("不支持的 steghide 格式版本 {version}");
+    }
+    Ok(p + 1)
 }
 
 /// steghide 完整提取入口：给定 JPEG 与口令，还原嵌入文件（Phase 2）。
@@ -542,11 +689,8 @@ pub fn extract_steghide(jpeg_path: &Path, passphrase: &str) -> anyhow::Result<St
     }
     let mut p = N_BITS_MAGIC;
 
-    // version：unary，读到 0 结束（CodeVersion=0 时首个 bit 即 0）
-    while p < stream_len && bits[p] == 1 {
-        p += 1;
-    }
-    p += 1; // 结束位 0
+    // version：unary，读到 0 结束；当前 steghide CodeVersion 仅支持 0。
+    p = consume_format_version(&bits, p)?;
 
     if p + ENC_ALGO_BITS + ENC_MODE_BITS > stream_len {
         anyhow::bail!("载体过短，无法读取加密信息");
@@ -570,83 +714,41 @@ pub fn extract_steghide(jpeg_path: &Path, passphrase: &str) -> anyhow::Result<St
         anyhow::bail!("明文长度为 0，数据异常");
     }
 
-    // ---- 取得 plain bit 流（加密则先解密）----
-    let plain_bits: Vec<u8> = if enc_algo == ENC_ALGO_NONE {
-        if p + n_plain_bits > stream_len {
-            anyhow::bail!("载体过短，明文区不完整");
-        }
-        bits[p..p + n_plain_bits].to_vec()
-    } else {
-        if enc_algo != ENC_ALGO_RIJNDAEL128 {
-            anyhow::bail!("暂仅支持默认 rijndael-128（AES）加密，读到算法 id={enc_algo}");
-        }
-        // mcrypt getEncryptedSize：16 字节 IV + ceil(n_plain_bits/128) 个块
-        let blocks = n_plain_bits.div_ceil(128);
-        let enc_total_bytes = AES_BLOCK_BYTES + blocks * AES_BLOCK_BYTES;
-        let enc_total_bits = enc_total_bytes * 8;
-        if p + enc_total_bits > stream_len {
-            anyhow::bail!("载体过短，加密区不完整");
-        }
-        // 加密区从位偏移 p 开始（可能非字节对齐），按位重打包为 IV+密文字节
-        let iv_ct = pack_bits_le(&bits[p..p + enc_total_bits]);
-        let key = derive_key(passphrase.as_bytes());
-        let decrypted = aes256_cbc_decrypt(&key, &iv_ct)?;
-        // 解密结果按 bit 展开回小端 bit 向量，再截断到 NPlainBits
-        let mut dec_bits = Vec::with_capacity(decrypted.len() * 8);
-        for byte in &decrypted {
-            for k in 0..8 {
-                dec_bits.push((byte >> k) & 1);
-            }
-        }
-        dec_bits.truncate(n_plain_bits);
-        dec_bits
-    };
-
-    // ---- 解析 plain 第一字节：compression flag ----
-    let compression_bit = plain_bits.first().copied().unwrap_or(0);
-    let is_compressed = compression_bit == 1;
-    let payload_bits: Vec<u8> = if is_compressed {
-        // compression(1) + NUncompressedBits(32) 之后才是 zlib 压缩数据
-        if plain_bits.len() < 1 + N_BITS_N_UNCOMPRESSED {
-            anyhow::bail!("压缩明文头部不完整");
-        }
-        let nunc_bytes = pack_bits_le(&plain_bits[1..1 + N_BITS_N_UNCOMPRESSED]);
-        let n_uncomp_bits = BitReader::new(&nunc_bytes).value(0, N_BITS_N_UNCOMPRESSED) as usize;
-        let comp_bytes = pack_bits_le(&plain_bits[1 + N_BITS_N_UNCOMPRESSED..]);
-        let mut decoder = flate2::read::ZlibDecoder::new(&comp_bytes[..]);
-        let mut uncompressed = Vec::new();
-        decoder
-            .read_to_end(&mut uncompressed)
-            .map_err(|e| anyhow::anyhow!("zlib 解压失败（口令错误或数据损坏）：{e}"))?;
-        // 解压结果按小端展开为 bit，长度须等于 NUncompressedBits
-        let mut ub = Vec::with_capacity(uncompressed.len() * 8);
-        for byte in &uncompressed {
-            for k in 0..8 {
-                ub.push((byte >> k) & 1);
-            }
-        }
-        if ub.len() < n_uncomp_bits {
-            anyhow::bail!(
-                "解压长度不足：期望 {n_uncomp_bits} bit，实际 {} bit",
-                ub.len()
-            );
-        }
-        ub.truncate(n_uncomp_bits);
-        ub
-    } else {
-        // 无压缩：去掉 compression flag 这 1 bit，其余即 checksum/filename/data
-        plain_bits[1..].to_vec()
-    };
-
-    // payload_bits 现在是 checksum/CRC/filename/data（无 compression 前缀）
-    // parse_plain_payload 从 checksum bit 开始读取
-    let payload_len = payload_bits.len();
-    parse_plain_payload(&payload_bits, payload_len, is_compressed)
+    if enc_algo == ENC_ALGO_NONE {
+        return parse_plain_bits(&bits, p, n_plain_bits);
+    }
+    if enc_algo != ENC_ALGO_RIJNDAEL128 {
+        anyhow::bail!("暂仅支持默认 rijndael-128（AES）加密，读到算法 id={enc_algo}");
+    }
+    // mcrypt getEncryptedSize：16 字节 IV + ceil(n_plain_bits/128) 个块
+    let blocks = n_plain_bits.div_ceil(128);
+    let enc_total_bytes = AES_BLOCK_BYTES + blocks * AES_BLOCK_BYTES;
+    let enc_total_bits = enc_total_bytes * 8;
+    if p + enc_total_bits > stream_len {
+        anyhow::bail!("载体过短，加密区不完整");
+    }
+    let iv_ct = pack_bits_le(&bits[p..p + enc_total_bits]);
+    let key = derive_key(passphrase.as_bytes());
+    let decrypted = aes256_cbc_decrypt(&key, &iv_ct)?;
+    let mut extracted = parse_plain_bytes(&decrypted, n_plain_bits)?;
+    extracted.encrypted = true;
+    Ok(extracted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn format_version_accepts_only_zero() {
+        assert_eq!(consume_format_version(&[0, 1, 0], 0).unwrap(), 1);
+        for bits in [&[1, 0, 1][..], &[1, 1, 0][..]] {
+            let error = consume_format_version(bits, 0).unwrap_err();
+            assert!(error.to_string().contains("不支持的 steghide 格式版本"));
+        }
+        assert!(consume_format_version(&[1], 0).is_err());
+    }
 
     #[test]
     fn fold_digest_uses_little_endian_xor() {
@@ -833,6 +935,88 @@ mod tests {
         let mut c = Selector::new(300, 43);
         let vc: Vec<u32> = (0..300).map(|i| c.get(i)).collect();
         assert_ne!(va, vc);
+    }
+
+    #[test]
+    fn parse_payload_rejects_empty_input() {
+        assert!(parse_plain_payload(&[], 0, 0, false).is_err());
+    }
+
+    #[test]
+    fn parse_payload_rejects_truncated_checksum() {
+        assert!(parse_plain_payload(&[1], 0, 1, false).is_err());
+    }
+
+    #[test]
+    fn parse_payload_distinguishes_absent_checksum() {
+        let mut payload = vec![0u8];
+        payload.extend(pack_bits_to_test_bits("b\0A"));
+        let bytes = pack_bits_le(&payload);
+        let parsed = parse_plain_payload(&bytes, 0, payload.len(), false).unwrap();
+        assert!(!parsed.has_checksum);
+        assert!(parsed.checksum_ok);
+    }
+
+    #[test]
+    fn parse_payload_reads_from_nonzero_bit_offset() {
+        let mut payload = vec![0u8];
+        payload.extend(pack_bits_to_test_bits("b\0A"));
+        let mut storage = vec![1u8];
+        storage.extend(payload.iter().copied());
+        let bytes = pack_bits_le(&storage);
+        let parsed = parse_plain_payload(&bytes, 1, payload.len(), false).unwrap();
+        assert_eq!(parsed.filename, "b");
+        assert_eq!(parsed.data, b"A");
+    }
+
+    fn pack_bits_to_test_bits(value: &str) -> Vec<u8> {
+        let mut bits = Vec::new();
+        for byte in value.bytes() {
+            for k in 0..8 {
+                bits.push((byte >> k) & 1);
+            }
+        }
+        bits
+    }
+
+    #[test]
+    fn uncompressed_limit_accepts_exact_boundary() {
+        assert!(validate_uncompressed_bits(MAX_UNCOMPRESSED_BYTES * 8).is_ok());
+        assert!(validate_uncompressed_bits(MAX_UNCOMPRESSED_BYTES * 8 + 1).is_err());
+        assert!(validate_uncompressed_bits(0).is_err());
+    }
+
+    #[test]
+    fn pack_byte_range_le_handles_unaligned_bits() {
+        let bytes = [0b1101_0010u8, 0b0110_1001];
+        assert_eq!(pack_byte_range_le(&bytes, 3, 9), &[0b0011_1010, 0x01]);
+    }
+
+    #[test]
+    fn zlib_decode_rejects_oversized_declaration() {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"small").unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(decompress_zlib_limited(&compressed, (MAX_UNCOMPRESSED_BYTES + 1) * 8).is_err());
+    }
+
+    #[test]
+    fn zlib_decode_rejects_output_exceeding_declaration() {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&vec![0u8; 1024]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(decompress_zlib_limited(&compressed, 8).is_err());
+    }
+
+    #[test]
+    fn zlib_decode_roundtrip() {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"hello").unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(decompress_zlib_limited(&compressed, 40).unwrap(), b"hello");
     }
 
     #[test]

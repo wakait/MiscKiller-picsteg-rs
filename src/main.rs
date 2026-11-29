@@ -1,6 +1,9 @@
 use clap::{ArgAction, Parser, ValueEnum};
 use colored::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OUTPUT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 mod opts;
 use opts::{Options, decode_param_string, merge_cli_into_options};
@@ -135,7 +138,7 @@ struct Cli {
     #[arg(long = "crack", action = ArgAction::SetTrue)]
     crack: bool,
 
-    /// 启用 steghide JPEG 口令字典爆破（stegseek 式 magic 快速校验，仅输出口令，仅 JPEG）
+    /// 启用 steghide JPEG 口令字典爆破（magic 快速校验 + 完整提取复核，输出候选口令，仅 JPEG）
     #[arg(long = "steghide-crack", action = ArgAction::SetTrue)]
     steghide_crack: bool,
 
@@ -386,6 +389,137 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn safe_embedded_filename(name: &str) -> anyhow::Result<&str> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+    {
+        anyhow::bail!("嵌入文件名不安全：{name:?}");
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if reserved {
+        anyhow::bail!("嵌入文件名使用系统保留名：{name:?}");
+    }
+    Ok(name)
+}
+
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let existing: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let new: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        if unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), 0x1) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
+fn output_temp_path(parent: &Path, pid: u32, counter: u64, entropy: u128) -> PathBuf {
+    parent.join(format!(".steghide-{pid}.{counter}.{entropy:x}.tmp"))
+}
+
+fn write_output_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    path.file_name()
+        .ok_or_else(|| anyhow::anyhow!("无效输出路径：{path:?}"))?;
+    let counter = OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let entropy = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let candidates: Vec<_> = (0..16u128)
+        .map(|attempt| output_temp_path(parent, std::process::id(), counter, entropy + attempt))
+        .collect();
+    write_output_atomic_with_candidates(path, data, &candidates)
+}
+
+fn write_output_atomic_with_candidates(
+    path: &Path,
+    data: &[u8],
+    candidates: &[PathBuf],
+) -> anyhow::Result<()> {
+    for temp in candidates {
+        match write_output_atomic_attempt(path, data, temp) {
+            Ok(true) => return Ok(()),
+            Ok(false) => continue,
+            Err(error) => {
+                return Err(anyhow::anyhow!("无法写入输出文件 {path:?}: {error}"));
+            }
+        }
+    }
+    anyhow::bail!("无法写入输出文件 {path:?}：临时文件连续碰撞");
+}
+
+fn write_output_atomic_attempt(path: &Path, data: &[u8], temp: &Path) -> std::io::Result<bool> {
+    use std::io::Write;
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(temp, path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(temp);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn steghide_output_path(
+    extracted: &steghidecrack::SteghideExtract,
+    requested: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if extracted.has_checksum && !extracted.checksum_ok {
+        anyhow::bail!("CRC32 校验未通过，拒绝写出可能损坏的数据");
+    }
+    match requested {
+        Some(path) => Ok(path),
+        None if extracted.filename.is_empty() => Ok(PathBuf::from("steghide_out.bin")),
+        None => Ok(PathBuf::from(safe_embedded_filename(&extracted.filename)?)),
+    }
+}
+
 /// 执行 steghide JPEG 完整提取（已知口令，还原嵌入文件）
 fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
     let password = cli.steghide_password.as_ref().ok_or_else(|| {
@@ -393,6 +527,7 @@ fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
     })?;
 
     let extracted = steghidecrack::extract_steghide(&cli.input, password)?;
+    let out_path = steghide_output_path(&extracted, cli.crack_out.clone())?;
 
     println!(
         "{} 原始文件名={:?} 大小={} 字节 压缩={} CRC32={}",
@@ -400,34 +535,20 @@ fn run_steghide_extract(cli: &Cli) -> anyhow::Result<()> {
         extracted.filename,
         extracted.data.len(),
         extracted.compressed,
-        if extracted.checksum_ok {
+        if !extracted.has_checksum {
+            "未提供"
+        } else if extracted.checksum_ok {
             "通过"
         } else {
-            "未通过/无校验"
+            "未通过"
         }
     );
-    if !extracted.checksum_ok {
-        println!(
-            "{}",
-            "[!] CRC32 校验未通过，提取数据可能已损坏或口令有误。".bright_yellow()
-        );
-    }
-
-    // 输出文件名：优先 --crack-out，否则用嵌入文件名，都没有则默认 steghide_out.bin
-    let out_path = cli.crack_out.clone().unwrap_or_else(|| {
-        if extracted.filename.is_empty() {
-            PathBuf::from("steghide_out.bin")
-        } else {
-            PathBuf::from(&extracted.filename)
-        }
-    });
-    std::fs::write(&out_path, &extracted.data)
-        .map_err(|e| anyhow::anyhow!("无法写入输出文件 {:?}: {e}", out_path))?;
+    write_output_atomic(&out_path, &extracted.data)?;
     println!("{} {:?}", "[i] 已写出嵌入文件：".bright_black(), out_path);
     Ok(())
 }
 
-/// 执行 steghide JPEG 口令 magic 字典爆破（stegseek 式快速校验，仅还原口令）
+/// 执行 steghide JPEG 口令字典爆破（magic 快速校验 + 完整提取复核，仅还原候选口令）
 fn run_steghide_crack(cli: &Cli) -> anyhow::Result<()> {
     let wordlist = cli
         .wordlist
@@ -439,19 +560,40 @@ fn run_steghide_crack(cli: &Cli) -> anyhow::Result<()> {
         Some(hit) => {
             println!(
                 "{} password={:?}（共尝试 {} 个候选）",
-                "[+] steghide 口令命中：".bright_green().bold(),
+                "[+] steghide 候选口令：".bright_green().bold(),
                 hit.password,
                 hit.tried
             );
-            println!(
-                "{}",
-                "[i] magic 校验为高置信候选（24-bit，存在理论假阳性），可用 --steghide-extract 配合该口令直接提取明文。"
-                    .bright_black()
-            );
+            if hit.unencrypted && !hit.has_checksum {
+                println!(
+                    "{}",
+                    "[!] 未加密且无校验和：候选仅通过结构解析，无法证明 seed 等价性，也无法证明字典中的原始口令唯一。"
+                        .bright_yellow()
+                );
+            } else if hit.unencrypted {
+                println!(
+                    "{}",
+                    "[!] 未加密载体仅能确认 seed 等价候选，无法证明字典中的原始口令唯一。"
+                        .bright_yellow()
+                );
+            }
+            if hit.unencrypted && !hit.has_checksum {
+                println!(
+                    "{}",
+                    "[i] 该候选未通过 CRC 或加密密钥校验；可用 --steghide-extract 写出结构解析结果。"
+                        .bright_black()
+                );
+            } else {
+                println!(
+                    "{}",
+                    "[i] 已通过完整提取复核（Selector、加密信息、解压与可用校验和）；可用 --steghide-extract 再次写出明文。"
+                        .bright_black()
+                );
+            }
             Ok(())
         }
         None => {
-            eprintln!("[-] 字典耗尽，未找到正确 steghide 口令");
+            eprintln!("[-] 字典耗尽，未找到可用 steghide 口令候选");
             std::process::exit(1);
         }
     }
@@ -964,4 +1106,129 @@ fn run_analyze(cli: &Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(name: &str) -> PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "misc_killer_steghide_{}_{}_{name}",
+            std::process::id(),
+            id
+        ))
+    }
+
+    #[test]
+    fn embedded_filename_rejects_paths() {
+        for name in [
+            "", ".", "..", "../x", "..\\x", "/tmp/x", "C:\\x", "C:x", "a/b", "a\\b",
+        ] {
+            assert!(safe_embedded_filename(name).is_err(), "accepted {name:?}");
+        }
+        assert_eq!(safe_embedded_filename("secret.txt").unwrap(), "secret.txt");
+    }
+
+    #[test]
+    fn atomic_output_replaces_existing_file() {
+        let path = temp_path("atomic.txt");
+        write_output_atomic(&path, b"old").unwrap();
+        write_output_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn atomic_temp_name_is_independent_of_output_name() {
+        let parent = Path::new("output-dir");
+        let temp = output_temp_path(parent, 123, 4, 0xabcd);
+        assert_eq!(temp.parent(), Some(parent));
+        assert_eq!(
+            temp.file_name().unwrap().to_string_lossy(),
+            ".steghide-123.4.abcd.tmp"
+        );
+    }
+
+    #[test]
+    fn atomic_output_attempt_reports_temp_collision_without_overwrite() {
+        let dir = temp_path("attempt-collision");
+        std::fs::create_dir(&dir).unwrap();
+        let output = dir.join("payload.bin");
+        let temp = dir.join(".steghide-attempt-collision.tmp");
+        std::fs::write(&temp, b"keep-temp").unwrap();
+
+        let written = write_output_atomic_attempt(&output, b"new", &temp).unwrap();
+
+        assert!(!written);
+        assert_eq!(std::fs::read(&temp).unwrap(), b"keep-temp");
+        assert!(!output.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_output_retries_after_temp_collision() {
+        let dir = temp_path("retry-collision");
+        std::fs::create_dir(&dir).unwrap();
+        let output = dir.join("payload.bin");
+        let stale = dir.join(".steghide-stale.tmp");
+        let fresh = dir.join(".steghide-fresh.tmp");
+        std::fs::write(&stale, b"keep-temp").unwrap();
+
+        write_output_atomic_with_candidates(&output, b"new", &[stale.clone(), fresh.clone()])
+            .unwrap();
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"keep-temp");
+        assert!(!fresh.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crc_failure_preserves_existing_output() {
+        let path = temp_path("crc.txt");
+        std::fs::write(&path, b"keep-me").unwrap();
+        let extracted = steghidecrack::SteghideExtract {
+            data: b"corrupted".to_vec(),
+            filename: "payload.txt".to_string(),
+            has_checksum: true,
+            checksum_ok: false,
+            compressed: false,
+            encrypted: false,
+        };
+        assert!(steghide_output_path(&extracted, Some(path.clone())).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn embedded_filename_rejects_reserved_and_control_names() {
+        for name in [
+            "CON",
+            "CONIN$",
+            "CONOUT$",
+            "nul.txt",
+            "COM1.log",
+            "COM¹",
+            "LPT9",
+            "LPT³.log",
+            "NUL .txt",
+            "CON .txt",
+            "COM¹ .txt",
+            "CONIN$ .txt",
+            "bad<name.txt",
+            "bad>name.txt",
+            "bad\"name.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "bad\nname",
+            "bad.name ",
+        ] {
+            assert!(safe_embedded_filename(name).is_err(), "accepted {name:?}");
+        }
+    }
 }
