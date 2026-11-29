@@ -538,8 +538,9 @@ fn parse_reversed_layout(stream: &[u8]) -> Option<WbStegoPayload> {
 /// 解析 wbStego4 帧。
 ///
 /// 无加密帧直接还原；`00 FF 01 <算法>` 加密帧在提供 `password` 时按算法解密
-/// （解密结果前 3 字节为扩展名标记）；even 散布帧与 2.x/3.x control-byte 帧返回
-/// 中文错误，供 CLI 直接呈现。
+/// （解密结果前 3 字节为扩展名标记）；2.x/3.x control-byte 帧在提供 `password`
+/// 时交由 [`crate::wbstego_legacy`] 按 Crypt→Unmix→ExtractPassword 顺序解密；
+/// even 散布帧返回中文错误，供 CLI 直接呈现。
 pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbStegoPayload> {
     anyhow::ensure!(stream.len() >= 6, "wbStego 数据过短，未发现有效帧");
 
@@ -614,18 +615,25 @@ pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbSt
     }
 
     // 3. wbStego 2.x/3.x control byte（field 首字节高两位置位且非 ASCII 标记；
-    //    mix/enc 帧以 0x40/0x80 等控制字节开头）
+    //    mix/enc 帧以 0x40/0x80 等控制字节开头）。该遗留格式的 Crypt/Unmix 均
+    //    以口令派生，必须提供 --wbstego-password。
     if field[0] & 0xC0 != 0 {
-        let kind = if field[0] & 0x80 != 0 {
-            "加密"
-        } else {
-            "mix 混合"
-        };
-        anyhow::bail!(
-            "wbStego 2.x/3.x {kind} control-byte 格式暂不支持（controlbyte=0x{:02x}），\
-             该遗留格式的混合/加密过程无可靠纯 Rust 复刻",
-            field[0]
-        );
+        let password = password.ok_or_else(|| {
+            anyhow::anyhow!(
+                "wbStego 2.x/3.x control-byte 帧（controlbyte=0x{:02x}）需要口令：\
+                 请用 --wbstego-password <口令> 提供",
+                field[0]
+            )
+        })?;
+        let legacy = crate::wbstego_legacy::decrypt_legacy(d, password)?;
+        // 遗留帧的 size 含 control byte；对外仍报告定位到的同一 size 值
+        let suspicious = looks_binary(&legacy.body);
+        return Ok(WbStegoPayload {
+            size,
+            field: legacy.field,
+            body: legacy.body,
+            suspicious,
+        });
     }
 
     // 4. even 均匀散布帧：field 为 [inner_size, 0, 0]，size 占流比例高

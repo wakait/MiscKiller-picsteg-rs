@@ -41,7 +41,8 @@
 //! “混合(mix)”样本做了完整真实验证，对加密样本只做结构性/确定性解析，未伪造明文断言。
 //! 详见单元测试。
 
-// 本模块的对外 API 由主流程统一接线（CLI）后才会被调用；在此之前不产生 dead_code 噪音。
+// 对外 API 已由主流程（wbstego::parse_frame）接线；LegacyPayload 的部分标志位
+// 目前仅供诊断与单测断言，保留 allow(dead_code) 以避免噪音。
 #![allow(dead_code)]
 
 use anyhow::{bail, ensure};
