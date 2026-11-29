@@ -543,3 +543,20 @@
 - **OpenPuff 结论**: 闭源 freeware；公开仅 libObfuscate（LGPL v3，加密/置乱 C 库），隐写编码层（载体位选择、自适应非线性编码、3 口令多层混淆、CSPRNG 洗牌）无公开规范，且无可用样本+口令。不伪造无法验证的提取，README 明确标注"暂不支持"及原因
 - **云端**: main CI run `46260192846` 六 job success
 - **下一步行动**: stegpy GIF/WebP/音频通路（官方支持但暂未覆盖）；OpenPuff 需官方工具生成带口令样本或公开编码规范后再评估；备选发布 v0.3.4
+
+### Iteration #31 - stegpy GIF/WebP/WAV 通路（2026-11-29，已完成）
+- **目标**: 用户指令"继续开发 GIF/WebP/音频通路"
+- **官方行为实证**（先读源码再写实现，并用官方 stegpy 生成样本读回）:
+  - GIF：官方在 `LOADING_STRATEGY=RGB_AFTER_DIFFERENT_PALETTE_ONLY` 下把每帧解码为调色板索引数组（非 RGB），按「帧→行→列」展平后走同一套 1/2/4 位交错 LSB；读取前执行 `normalize_gif_palette` 把重复颜色索引映射到首次出现位置。stegpy 保存的 GIF 为全局调色板、整帧、disposal=0，故可确定性复刻；逐帧局部调色板会触发 PIL 转 RGB + 中位切分量化，该路径依赖 Pillow 内部实现，本工具明确报错不伪造
+  - WebP：官方走 `Image.open(...).convert("RGB")` 像素通路，保存时 `lossless=True,minimize_size=True`；用纯 Rust `image-webp 0.2.4`（支持有损/无损、无 unsafe）解码
+  - WAV：官方固定取文件前 10000 字节为头部、其余为承载区，按像素通路规则嵌入；工具同样跳过前 10000 字节
+- **实现**（`58463f5`）:
+  - `src/stegpy.rs` 新增 `extract_gif/extract_webp/extract_wav`，核心 `extract_from_rgb` 泛化为 `decode_host`（RGB/索引/PCM 共用逆交错）
+  - GIF 按 PIL 语义实现逐帧合成：首帧透明填充、透明索引跳过、disposal Background/Previous 恢复；palette 去重复刻 `normalize_gif_palette` 的 remap 部分
+  - 新增依赖 `gif 0.13.3` + `image` 的 `webp` feature（`image-webp 0.2.4`），均为纯 Rust、无 C 绑定
+  - `src/main.rs` 按魔数分派 GIF87a/GIF89a、RIFF+WEBP、RIFF+WAVE；`.gitattributes` 补充 gif/webp/wav 为 binary 防止行尾转换
+- **样本**（8 个，官方 stegpy 生成并 `read_message` 读回校验）: GIF 明文/加密/bits4/跨三帧 bits1；WebP 明文/加密（无损）；WAV 明文/加密（标准 8-bit PCM，12044B）
+- **验证**: 207 单测（+13：8 个真实样本、缺口令 WAV、局部调色板拒绝、调色板去重、透明/disposal 合成×2）+ 15 + 8 集成全过；fmt/clippy `-D warnings` 零告警；错误路径（短 WAV、普通 GIF、局部调色板 GIF、有损 WebP）均明确报错不崩溃；dev-release 构建通过
+- **文档/分发**（`8c75836`）: README 更新功能表、stegpy 章节（GIF/WebP/WAV 原理与边界）、参数表、格式支持与原理简述；功能菜单 [19] 与使用说明同步格式范围
+- **云端**: main CI run `46261834907` 六 job success
+- **下一步行动**: 备选发布 v0.3.4 纳入 GIF/WebP/WAV；OpenPuff 仍需官方样本+口令或公开编码规范后再评估
