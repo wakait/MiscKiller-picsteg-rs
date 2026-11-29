@@ -29,9 +29,23 @@
 //! 浮点累加在帧中插入随机字节做均匀散布。逆运算依赖 Delphi 浮点误差与随机填充，
 //! 官方 Undistribute 对本仓库样本不收敛，zsteg 的 even 分支同样无法还原这些样本，
 //! 因此本模块对 even 帧返回明确错误，不输出不可靠的猜测结果。
+//!
+//! ## 4.x 块加密帧（`00 FF 01 <algo>`）
+//! 算法编号 1=Blowfish、2=Twofish、3=CAST128、4=Rijndael，规格来自官方
+//! `EncryptedDataFile.pas` 与内置 DCPCrypt 库源码，并已用官方样本逐字节验证：
+//! - 密钥 = `SHA-1(口令)` 20 字节（`GenerateKey` + keySize=160bit）；
+//! - CAST128 取前 16 字节（官方 keySize=128）；Twofish 右侧补零到 24 字节
+//!   （DCPCrypt `Size<=192 → 192`）；Rijndael 补零到 24 字节（`Size<=24 → KC=6`，
+//!   即 AES-192）；Blowfish 直接用 20 字节；
+//! - `Init(Key, keySize, nil)` 无显式 IV：官方二进制以 DCP1COMPAT 编译，
+//!   `CV := E(0xFF^block)`；整块标准 CBC，尾部不足一块时 `CV := E(CV)` 后异或；
+//! - 加密前官方必先 `Prepend3CharExt`，故解密结果前 3 字节为扩展名标记。
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+use cipher::{BlockDecrypt, BlockEncrypt, BlockSizeUser, KeyInit};
+use sha1::{Digest, Sha1};
 
 use crate::imageio::{Image, ImgFormat};
 
@@ -50,6 +64,28 @@ pub struct WbStegoPayload {
     pub field: [u8; 3],
     /// 实际载荷字节（frame 中 field 之后、长度 size-3 的部分）
     pub body: Vec<u8>,
+    /// 加密帧解密后正文大部分不可打印，提示口令可能错误（格式本身无认证码）
+    pub suspicious: bool,
+}
+
+/// 解密正文的“可打印比例”阈值：低于该值提示口令可能错误。
+///
+/// wbStego 4.x 加密帧没有校验和或认证码，3 字节扩展名标记对错误口令只有约
+/// 97% 的排除率（首字节需字母/反斜杠、后两字节需可打印），因此补充正文可打印
+/// 比例作为启发式提示。该信号只用于告警，不改变退出码：真实二进制载荷
+/// （png/zip 等）本身可打印比例就低，无法据此硬性拒绝。
+const SUSPICIOUS_PRINTABLE_RATIO: f64 = 0.5;
+
+/// 判断正文是否“大部分不可打印”（长度不足 8 字节时不做判断）。
+fn looks_binary(body: &[u8]) -> bool {
+    if body.len() < 8 {
+        return false;
+    }
+    let printable = body
+        .iter()
+        .filter(|&&b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .count();
+    (printable as f64) / (body.len() as f64) < SUSPICIOUS_PRINTABLE_RATIO
 }
 
 /// 把 LSB 比特流按 MSB-first（先到比特进高位）打包为字节，不足 8 位的尾部丢弃。
@@ -166,6 +202,82 @@ fn algo_name(id: u8) -> Option<&'static str> {
     }
 }
 
+/// DCPCrypt 分组密码 CBC 解密（`TDCP_blockcipher64/128.DecryptCBC` 的等价实现）。
+///
+/// wbStego4.3open 官方二进制以 DCP1COMPAT 兼容模式编译（源码中该开关默认注释，
+/// 但实测密文只有按 0xFF 初值才能还原）：`Init(Key, keySize, nil)` 无显式 IV 时
+/// `IV := E(0xFF^block)`、`CV := IV`。整块按标准 CBC 解密；尾部不足一个块时先
+/// `CV := E(CV)` 再与密文尾部异或（DCPCrypt 特有的无填充尾部处理）。
+///
+/// 该语义已用 samples/wbstego 的 Blowfish/Twofish/CAST128/Rijndael 四个官方样本
+/// 逐字节验证。
+fn dcp_cbc_decrypt<C: BlockEncrypt + BlockDecrypt + KeyInit>(
+    key: &[u8],
+    ciphertext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let cipher = C::new_from_slice(key).map_err(|_| anyhow::anyhow!("wbStego 密钥长度不合法"))?;
+    let block = <C as BlockSizeUser>::block_size();
+
+    // CV 初值 = E(0xFF^block)（DCP1COMPAT 语义）
+    let mut cv = vec![0xFFu8; block];
+    let mut buf = cipher::generic_array::GenericArray::clone_from_slice(&cv);
+    cipher.encrypt_block(&mut buf);
+    cv.copy_from_slice(&buf);
+
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut pos = 0;
+    while pos + block <= ciphertext.len() {
+        let chunk = &ciphertext[pos..pos + block];
+        let mut buf = cipher::generic_array::GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut buf);
+        for i in 0..block {
+            out.push(buf[i] ^ cv[i]);
+        }
+        cv.copy_from_slice(chunk);
+        pos += block;
+    }
+    if pos < ciphertext.len() {
+        let mut buf = cipher::generic_array::GenericArray::clone_from_slice(&cv);
+        cipher.encrypt_block(&mut buf);
+        cv.copy_from_slice(&buf);
+        for i in 0..(ciphertext.len() - pos) {
+            out.push(ciphertext[pos + i] ^ cv[i]);
+        }
+    }
+    Ok(out)
+}
+
+/// 解密 wbStego4 块加密载荷（Algorithm 1..=4）。
+///
+/// 密钥为 `SHA-1(口令)` 共 20 字节（对应官方 `GenerateKey` + keySize=160bit）：
+/// - Blowfish 直接用 20 字节；
+/// - Twofish 右侧补零到 24 字节（DCPCrypt `Size<=192 → 192`）；
+/// - CAST128 取前 16 字节（官方 keySize=128）；
+/// - Rijndael 右侧补零到 24 字节（DCPCrypt `Size<=24 字节 → KC=6`，即 AES-192）。
+pub fn decrypt_payload(
+    algorithm: u8,
+    password: &str,
+    ciphertext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!ciphertext.is_empty(), "wbStego 加密载荷为空");
+    let key = Sha1::digest(password.as_bytes()).to_vec();
+    match algorithm {
+        ENC_BLOWFISH => dcp_cbc_decrypt::<blowfish::Blowfish>(&key, ciphertext),
+        ENC_TWOFISH => {
+            let mut k = key;
+            k.resize(24, 0);
+            dcp_cbc_decrypt::<twofish::Twofish>(&k, ciphertext)
+        }
+        ENC_CAST128 => dcp_cbc_decrypt::<cast5::Cast5>(&key[..16], ciphertext),
+        ENC_RIJNDAEL => {
+            let mut k = key;
+            k.resize(24, 0);
+            dcp_cbc_decrypt::<aes::Aes192>(&k, ciphertext)
+        }
+        other => anyhow::bail!("未知的 wbStego 加密算法编号 {other}"),
+    }
+}
+
 /// 判断 field 是否为 7-bit ASCII 扩展名/标记（无通配符），与 zsteg valid_ext? 一致。
 fn is_ascii_marker(field: [u8; 3]) -> bool {
     field
@@ -259,16 +371,22 @@ fn parse_reversed_layout(stream: &[u8]) -> Option<WbStegoPayload> {
         body.extend_from_slice(&block[seg..2 * seg]);
         body.extend_from_slice(&block[..seg]);
         body.push(b'\n'); // 标准 body 以换行结尾
-        return Some(WbStegoPayload { size, field, body });
+        return Some(WbStegoPayload {
+            size,
+            field,
+            body,
+            suspicious: false,
+        });
     }
     None
 }
 
 /// 解析 wbStego4 帧。
 ///
-/// 成功返回 [`WbStegoPayload`]；遇到加密帧、even 散布帧或非 wbStego 数据时返回
+/// 无加密帧直接还原；`00 FF 01 <算法>` 加密帧在提供 `password` 时按算法解密
+/// （解密结果前 3 字节为扩展名标记）；even 散布帧与 2.x/3.x control-byte 帧返回
 /// 中文错误，供 CLI 直接呈现。
-pub fn parse_frame(stream: &[u8]) -> anyhow::Result<WbStegoPayload> {
+pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbStegoPayload> {
     anyhow::ensure!(stream.len() >= 6, "wbStego 数据过短，未发现有效帧");
 
     // BMP 帧从字节 0 开始；PNG 帧前导零，需扫描定位
@@ -294,11 +412,38 @@ pub fn parse_frame(stream: &[u8]) -> anyhow::Result<WbStegoPayload> {
     // 1. 加密帧：00 FF hdr_len，加密头紧随 field 之后（优先于其他判定）
     if is_encrypted_marker(field) {
         let hdr_len = field[2] as usize;
-        let algo = d.get(6).copied().and_then(algo_name).unwrap_or("未知算法");
-        anyhow::bail!(
-            "wbStego 加密载荷暂不支持：检测到加密头（{hdr_len} 字节，{algo}），\
-             该工具的密钥派生过程无公开规范，无法可靠解密"
+        anyhow::ensure!(
+            hdr_len == 1,
+            "wbStego 加密头长度异常（{hdr_len} 字节），暂不支持"
         );
+        let algo = *d
+            .get(6)
+            .ok_or_else(|| anyhow::anyhow!("wbStego 加密头不完整"))?;
+        let name =
+            algo_name(algo).ok_or_else(|| anyhow::anyhow!("wbStego 未知加密算法编号 {algo}"))?;
+        let password = password.ok_or_else(|| {
+            anyhow::anyhow!(
+                "wbStego 加密载荷（{name}）：需用 --wbstego-password <口令> 提供解密口令"
+            )
+        })?;
+        let body_end = (3 + size).min(d.len());
+        anyhow::ensure!(body_end >= 7, "wbStego 加密载荷长度异常");
+        let plain = decrypt_payload(algo, password, &d[7..body_end])?;
+        // 官方加密前必先 Prepend3CharExt：明文 = 3 字节扩展名标记 + 原始数据
+        anyhow::ensure!(plain.len() >= 3, "wbStego 解密结果过短，口令可能错误");
+        let ext = [plain[0], plain[1], plain[2]];
+        anyhow::ensure!(
+            is_plaintext_ext(ext),
+            "wbStego 解密结果不是有效扩展名标记，口令可能错误或数据损坏"
+        );
+        let body = plain[3..].to_vec();
+        let suspicious = looks_binary(&body);
+        return Ok(WbStegoPayload {
+            size,
+            field: ext,
+            body,
+            suspicious,
+        });
     }
 
     // 2. 常规无加密帧：field 为首字节字母开头的 7-bit ASCII 扩展名/标记。
@@ -306,7 +451,12 @@ pub fn parse_frame(stream: &[u8]) -> anyhow::Result<WbStegoPayload> {
     if is_plaintext_ext(field) {
         let body_end = (3 + size).min(d.len());
         let body = d[6..body_end].to_vec();
-        return Ok(WbStegoPayload { size, field, body });
+        return Ok(WbStegoPayload {
+            size,
+            field,
+            body,
+            suspicious: false,
+        });
     }
 
     // 3. wbStego 2.x/3.x control byte（field 首字节高两位置位且非 ASCII 标记；
@@ -341,7 +491,7 @@ pub fn parse_frame(stream: &[u8]) -> anyhow::Result<WbStegoPayload> {
 }
 
 /// 提取并解析的一站式入口。
-pub fn extract(img: &Image, path: &Path) -> anyhow::Result<WbStegoPayload> {
+pub fn extract(img: &Image, path: &Path, password: Option<&str>) -> anyhow::Result<WbStegoPayload> {
     anyhow::ensure!(
         matches!(img.format, ImgFormat::Bmp | ImgFormat::Png),
         "wbStego 提取仅支持 BMP/PNG 输入"
@@ -353,7 +503,7 @@ pub fn extract(img: &Image, path: &Path) -> anyhow::Result<WbStegoPayload> {
     {
         return Ok(payload);
     }
-    parse_frame(&stream)
+    parse_frame(&stream, password)
 }
 
 #[cfg(test)]
@@ -390,7 +540,7 @@ mod tests {
         stream.extend_from_slice(b"txt");
         stream.extend_from_slice(body);
         stream.extend_from_slice(&[0x0A, 0, 0]);
-        let payload = parse_frame(&stream).expect("应成功解析无加密帧");
+        let payload = parse_frame(&stream, None).expect("应成功解析无加密帧");
         assert_eq!(payload.size, 22);
         assert_eq!(&payload.field, b"txt");
         assert_eq!(payload.body, body);
@@ -403,25 +553,47 @@ mod tests {
         let mut stream = vec![22u8, 0, 0];
         stream.extend_from_slice(b"ABC");
         stream.extend_from_slice(body);
-        let payload = parse_frame(&stream).unwrap();
+        let payload = parse_frame(&stream, None).unwrap();
         assert_eq!(&payload.field, b"ABC");
         assert_eq!(payload.body, body);
     }
 
     #[test]
-    fn rejects_encrypted_frame() {
-        // 00 FF 01 | algo=1(Blowfish) | 密文
+    fn encrypted_frame_requires_password() {
+        // 00 FF 01 | algo=1(Blowfish) | 密文：未提供口令时应明确提示
         let stream = vec![0x1A, 0, 0, 0x00, 0xFF, 0x01, 0x01, 0x0D, 0x43, 0xF5];
-        let err = parse_frame(&stream).unwrap_err().to_string();
+        let err = parse_frame(&stream, None).unwrap_err().to_string();
         assert!(err.contains("加密"), "错误应提示加密，实际：{err}");
         assert!(err.contains("Blowfish"));
+        assert!(err.contains("--wbstego-password"), "应提示口令参数：{err}");
+    }
+
+    #[test]
+    fn encrypted_frame_wrong_password_is_not_silent() {
+        // 同一帧用错误口令解密：应被扩展名标记校验拒绝，或标记 suspicious 告警。
+        // （wbStego 加密帧无认证码，3 字节标记对错误口令只有约 97% 排除率）
+        let stream = vec![0x1A, 0, 0, 0x00, 0xFF, 0x01, 0x01, 0x0D, 0x43, 0xF5];
+        match parse_frame(&stream, Some("wrong-password")) {
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("口令可能错误") || msg.contains("扩展名标记"),
+                    "实际：{msg}"
+                );
+            }
+            Ok(payload) => assert!(
+                payload.suspicious,
+                "错误口令若未被拒绝，必须标记可疑：field={:?} body={:?}",
+                payload.field, payload.body
+            ),
+        }
     }
 
     #[test]
     fn rejects_even_distributed_frame() {
         // 复刻 even 帧头：size=81，field=16 00 00
         let stream = vec![0x51, 0, 0, 0x16, 0, 0, b't', 1, 2, 3, 4];
-        let err = parse_frame(&stream).unwrap_err().to_string();
+        let err = parse_frame(&stream, None).unwrap_err().to_string();
         assert!(
             err.contains("even") || err.contains("均匀散布"),
             "实际：{err}"
@@ -432,7 +604,7 @@ mod tests {
     fn rejects_legacy_control_byte() {
         // control byte 高两位置位（0x80）
         let stream = vec![10u8, 0, 0, 0x80, 0x00, 0x00, 1, 2, 3, 4];
-        let err = parse_frame(&stream).unwrap_err().to_string();
+        let err = parse_frame(&stream, None).unwrap_err().to_string();
         assert!(err.contains("2.x/3.x"), "实际：{err}");
     }
 
@@ -467,11 +639,11 @@ mod tests {
 
     #[test]
     fn rejects_garbage_and_oversized_length() {
-        assert!(parse_frame(&[1, 2]).is_err());
+        assert!(parse_frame(&[1, 2], None).is_err());
         let big = vec![0xFF, 0xFF, 0xFF, 0, 0, 0, 1, 2, 3];
-        assert!(parse_frame(&big).is_err());
+        assert!(parse_frame(&big, None).is_err());
         let zero = vec![0, 0, 0, b't', b'x', b't', 1, 2];
-        assert!(parse_frame(&zero).is_err());
+        assert!(parse_frame(&zero, None).is_err());
     }
 
     #[test]

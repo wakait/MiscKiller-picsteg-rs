@@ -200,9 +200,13 @@ struct Cli {
     #[arg(long = "jsteg-out")]
     jsteg_out: Option<PathBuf>,
 
-    /// wbStego4 隐写载荷提取（仅 BMP/PNG，无加密帧）
+    /// wbStego4 隐写载荷提取（BMP/PNG；加密帧需配合 --wbstego-password）
     #[arg(long = "wbstego-extract", action = ArgAction::SetTrue)]
     wbstego_extract: bool,
+
+    /// wbStego 加密载荷的解密口令（配合 --wbstego-extract；支持 Blowfish/Twofish/CAST128/Rijndael）
+    #[arg(long = "wbstego-password")]
+    wbstego_password: Option<String>,
 
     /// 将 wbStego 提取的载荷写入该文件（配合 --wbstego-extract）
     #[arg(long = "wbstego-out")]
@@ -818,7 +822,7 @@ fn run_wbstego_extract(cli: &Cli) -> anyhow::Result<()> {
     }
 
     let img = imageio::Image::load(&cli.input)?;
-    let payload = wbstego::extract(&img, &cli.input)?;
+    let payload = wbstego::extract(&img, &cli.input, cli.wbstego_password.as_deref())?;
 
     // field 为 7-bit ASCII 扩展名/标记（加密与 even 已在 parse_frame 拦截）
     let marker = String::from_utf8_lossy(&payload.field);
@@ -845,6 +849,13 @@ fn run_wbstego_extract(cli: &Cli) -> anyhow::Result<()> {
         })
         .collect::<String>();
     println!("{}", format!("    明文预览: {preview}").bright_black());
+    if payload.suspicious {
+        println!(
+            "{}",
+            "[!] 解密正文大部分为不可打印字节，口令可能错误（wbStego 加密帧无认证码，无法强校验）"
+                .bright_yellow()
+        );
+    }
 
     if let Some(out_path) = &cli.wbstego_out {
         std::fs::write(out_path, &payload.body)?;
