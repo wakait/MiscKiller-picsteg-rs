@@ -22,6 +22,7 @@
 | 加密载荷爆破 | stegseek | 针对 OpenStego 载荷进行字典攻击（PBKDF2 + AES） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
+| wbStego4 载荷提取 | wbStego4open | 逆向官方 Delphi 编码，确定性提取 BMP/PNG 无加密 wbStego 帧 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
 | 压缩数据识别 | zsteg | 自动识别 zlib 压缩流并尝试解压 |
 | 专有格式识别 | zsteg | 识别 OpenStego、wbStego 等工具的特征头 |
@@ -154,6 +155,35 @@ chi-square[A]: 通道恒定或有效配对不足，跳过
 
 > **能力边界**：卡方攻击仅对**顺序、LSB 位平面替换**敏感。对随机/非顺序散布、非 LSB 位（如藏在 bit3）、调色板索引 BMP、极低比例嵌入、以及 F5/steghide 等 JPEG DCT 域算法无效；自然高纹理图也可能偶现高 p，须与 LSB 提取、文件雕刻等结果交叉验证。该功能仅支持 PNG/BMP，JPEG 请使用 `--jpeg-stego`。
 
+## wbStego4 载荷提取（BMP/PNG）
+
+wbStego4 是一款 Delphi 编写的经典隐写工具，把任意文件藏进 BMP（以及由 BMP 转换的 PNG）像素字节的最低位。本工具对照 wbStego4.3open 官方源码（`BMPReplace.pas`/`DataFile.pas`）逐字节还原其编码，提供确定性提取，仅支持无加密帧。
+
+### 编码与帧格式
+
+- **比特承载（24bpp BMP）**：载体像素区（imagedata，含 4 字节行填充、保持原始 bottom-up 顺序）的每个颜色字节承载 1 比特，取其 LSB；秘密字节按 `bit7 → bit0` 顺序写入，提取时按 MSB-first 打包。
+- **wbStego4 帧**：`[3 字节小端 size][3 字节字段][size-3 字节载荷]`。3 字节字段在无加密时是原始文件扩展名/标记（如 `txt`、`ABC`、`foo`，无扩展名时用 `/`/`\` 填充）；帧末另有 3 字节内层 size。
+- **PNG 差异**：wbStego4open 本身只写 BMP，PNG 样本是 BMP 转换产物。其调色板 BGR 通道（跳过 alpha）的 LSB 流与 BMP 蓝通道一致，呈反转帧布局，工具会自动识别并按行（6 字节块）还原载荷。
+- **加密帧**：字段为 `00 FF hdr_len`，加密头首字节标识算法（1=Blowfish、2=Twofish、3=CAST128、4=Rijndael）。其密钥派生无公开规范，本工具识别后给出明确中文报错，不做猜测性解密。
+- **even（均匀散布）帧**：对应官方「Distribute data evenly」选项，按浮点 Bresenham 间距插入随机字节。逆散布依赖 Delphi 浮点语义且对本仓库样本不收敛（zsteg 的 even 分支同样无法还原），工具识别后明确报错。
+- **2.x/3.x control-byte / mix 遗留帧**：字段首字节高两位置位（`0x40`/`0x80`），同样给出明确报错。
+
+```bash
+# 终端打印帧信息、明文预览，并把原始载荷输出到 stdout
+misc_killer_picsteg_rs --wbstego-extract 隐写.bmp
+
+# 直接把载荷写入文件
+misc_killer_picsteg_rs --wbstego-extract --wbstego-out payload.bin 隐写.bmp
+```
+
+输出示例：
+
+```text
+[+] wbStego 帧：size=22 标记="txt" 载荷 19 字节
+    明文预览: SuperSecretMessage
+[i] 已将 19 字节载荷写入 payload.bin
+```
+
 ## JPEG DCT 域隐写分析
 
 PNG/BMP 的隐写通常改像素最低位，而 JPEG 的信息承载单位是 8×8 块经过离散余弦变换（DCT）并量化后的系数。本工具提供两类互补的 JPEG 分析能力：**JSteg 确定性提取**与 **F5/steghide 启发式盲检测**，均仅支持 JPEG 输入（按 `FF D8 FF` 魔数校验）。
@@ -253,6 +283,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--crack-out <路径>` | 将解密得到的明文写入该路径 |
 | `--jsteg` | 启用 JPEG JSteg（DCT 域 LSB）检测与载荷提取 |
 | `--jsteg-out <路径>` | 将 JSteg 提取的原始字节写入该路径 |
+| `--wbstego-extract` | 启用 wbStego4 载荷提取（仅 BMP/PNG，无加密帧） |
+| `--wbstego-out <路径>` | 将 wbStego 提取的载荷写入该路径；缺省时打印到 stdout |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
 | `--stego-out <路径>` | 将盲检测完整文本报告写入该路径 |
 | `--chi-square` | 启用 PNG/BMP 的 LSB 卡方（chi-square）统计攻击 |
@@ -261,8 +293,8 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 
 ## 支持的图片格式
 
-- **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻
-- **BMP**：完整支持 LSB 分析与 LSB 卡方攻击
+- **PNG**：完整支持 LSB 分析、LSB 卡方攻击、文本块元数据、IHDR 爆破、文件雕刻，以及 wbStego4 无加密载荷提取
+- **BMP**：完整支持 LSB 分析、LSB 卡方攻击，以及 wbStego4 无加密载荷提取
 - **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取，以及基于校准攻击的 F5/steghide 启发式盲检测
 
 ## 工作原理简述

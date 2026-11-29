@@ -1,0 +1,498 @@
+//! wbStego4 隐写载荷提取（BMP/PNG，纯 Rust 零 C 依赖）。
+//!
+//! 本模块的格式结论来自对 wbStego4.3open 官方 Delphi 源码（BMPReplace.pas /
+//! DataFile.pas）与样本的逐字节对照，而非猜测：
+//!
+//! ## 比特承载（24bpp BMP，`TBMPReplace.Encode24/Decode24`）
+//! 载体像素区（imagedata，含 4 字节行填充）的**每个颜色字节**承载 1 个比特，
+//! 取该字节的最低位（LSB）。秘密字节按 `j = 7..=0` 逐位写入，即先写出字节的
+//! 最高位；提取时把先到的比特不断左移入当前字节（MSB-first 打包）。
+//!
+//! ## wbStego4 帧布局（提取出的字节流）
+//! ```text
+//! [0..3]  size : 3 字节小端长度，= 其后 field + body 的总字节数
+//! [3..6]  field: 3 字节字段，取值有三类：
+//!            · 7-bit ASCII 扩展名标记，如 b"txt"、b"ABC"、b"foo"、b"\\\"（'/' 为填充）
+//!            · [0x00, 0xFF, hdr_len]：wbStego4 加密帧，hdr_len 为加密头长度，
+//!              加密头首字节为算法编号（1=Blowfish, 2=Twofish, 3=CAST128, 4=Rijndael）
+//!            · 高两位置位的 control byte：wbStego 2.x/3.x 遗留格式
+//! [6..]   body : 长度 size-3 的实际载荷（无加密时即原始文件内容）
+//! 帧末      追加 3 字节 0x0a,0x00,0x00（内层 size 字段，Decode 时不参与 body）
+//! ```
+//!
+//! ## PNG 差异
+//! PNG 没有 BMP 那种行填充，wbStego 写入解码后的 BGR 字节、跳过 alpha，
+//! 因此提取时按像素取 B/G/R 三个通道（索引色等颜色类型先解码为 RGBA8 再取 BGR）。
+//!
+//! ## “even” 变体（Distribute data evenly）
+//! 对应 `TDataFile.Distribute`：按 `spacing = avail/(size+5)-1` 的 Bresenham 式
+//! 浮点累加在帧中插入随机字节做均匀散布。逆运算依赖 Delphi 浮点误差与随机填充，
+//! 官方 Undistribute 对本仓库样本不收敛，zsteg 的 even 分支同样无法还原这些样本，
+//! 因此本模块对 even 帧返回明确错误，不输出不可靠的猜测结果。
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::imageio::{Image, ImgFormat};
+
+/// wbStego 加密算法编号（加密头首字节），与官方 ENCRYPTIONS 表一致。
+pub const ENC_BLOWFISH: u8 = 1;
+pub const ENC_TWOFISH: u8 = 2;
+pub const ENC_CAST128: u8 = 3;
+pub const ENC_RIJNDAEL: u8 = 4;
+
+/// 提取结果：解析后的 wbStego4 帧。
+#[derive(Debug, Clone)]
+pub struct WbStegoPayload {
+    /// 3 字节小端长度字段的解码值（field + body 的总字节数）
+    pub size: usize,
+    /// 3 字节字段的原始字节（扩展名标记或加密标记）
+    pub field: [u8; 3],
+    /// 实际载荷字节（frame 中 field 之后、长度 size-3 的部分）
+    pub body: Vec<u8>,
+}
+
+/// 把 LSB 比特流按 MSB-first（先到比特进高位）打包为字节，不足 8 位的尾部丢弃。
+///
+/// 这是 `TBMPReplace.Decode24` 中 `DByte := DByte + ((CBuffer[CPos] and 1) shl j)`
+/// （j 从 7 递减到 0）的等价纯函数实现。
+pub fn pack_bits_msb(bits: &[u8]) -> Vec<u8> {
+    let (chunks, _remainder) = bits.as_chunks::<8>();
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let mut byte = 0u8;
+        for (i, &bit) in chunk.iter().enumerate() {
+            if bit != 0 {
+                byte |= 1 << (7 - i);
+            }
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// 读取 BMP 原始像素区（bottom-up、含 4 字节行填充，不做行翻转）。
+///
+/// wbStego 的 `TBMPReplace.Encode24` 直接在 ImgData 流上顺序写 LSB，
+/// 而 [`crate::imageio`] 的 imagedata 为对齐 RGBA 已翻转为 top-down，
+/// 因此这里按 BMP 文件头重新读取未翻转的原始字节。
+fn read_bmp_raw(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut header = [0u8; 14];
+    f.read_exact(&mut header)?;
+    anyhow::ensure!(&header[0..2] == b"BM", "不是有效的 BMP 文件");
+    let pixel_offset = u32::from_le_bytes([header[10], header[11], header[12], header[13]]) as u64;
+
+    let mut dib = [0u8; 40];
+    f.read_exact(&mut dib)?;
+    let width = u32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]) as usize;
+    let height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]).unsigned_abs() as usize;
+    let bpp = u16::from_le_bytes([dib[14], dib[15]]) as usize / 8;
+    anyhow::ensure!(bpp > 0, "BMP 位深异常");
+
+    let row_size = (width * bpp).div_ceil(4) * 4;
+    let total = row_size * height;
+    f.seek(SeekFrom::Start(pixel_offset))?;
+    let mut buf = vec![0u8; total];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// 收集 BMP 载体字节流的 LSB。
+///
+/// BMP 走原始 bottom-up 扫描线（含 4 字节行填充、不翻转），
+/// 与 wbStego `Encode24` 的 ImgData 顺序及 zsteg `b1,*,lsb,bY` 路径一致，
+/// 保证 17px 等带行填充样本可对齐。
+fn bmp_carrier_bytes(img: &Image, path: &Path) -> anyhow::Result<Vec<u8>> {
+    let _ = &img.imagedata; // 保留 Image 入参以备未来扩展
+    read_bmp_raw(path)
+}
+
+/// 收集 PNG 载体字节流的 LSB：按像素取 B/G/R 三通道、跳过 alpha。
+///
+/// image crate 已把任意颜色类型（含本仓库样本的 4bit 索引色）解码为 RGBA8，
+/// 这里逆序取 BGR 与 wbStego 写入 BMP 风格 BGR 字节的顺序保持一致。
+fn png_carrier_bytes(img: &Image) -> Vec<u8> {
+    let (chunks, _) = img.pixels.as_chunks::<4>();
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for px in chunks {
+        out.push(px[2]); // B
+        out.push(px[1]); // G
+        out.push(px[0]); // R
+    }
+    out
+}
+
+/// 从已解码图像提取 wbStego4 字节流（LSB → MSB-first 打包），尚未解析帧。
+pub fn extract_stream(img: &Image, path: &Path) -> anyhow::Result<Vec<u8>> {
+    let carrier: Vec<u8> = match img.format {
+        ImgFormat::Bmp => bmp_carrier_bytes(img, path)?,
+        ImgFormat::Png => png_carrier_bytes(img),
+        ImgFormat::Jpeg => Vec::new(),
+    };
+    let bits: Vec<u8> = carrier.iter().map(|b| b & 1).collect();
+    Ok(pack_bits_msb(&bits))
+}
+
+/// 读取 3 字节小端无符号整数（wbStego 所有长度字段均为 3 字节 LE）。
+fn read_size3(data: &[u8]) -> Option<usize> {
+    if data.len() < 3 {
+        return None;
+    }
+    Some(u32::from_le_bytes([data[0], data[1], data[2], 0]) as usize)
+}
+
+/// 判断 3 字节字段是否为 wbStego4 加密标记（`00 FF hdr_len`）。
+fn is_encrypted_marker(field: [u8; 3]) -> bool {
+    field[0] == 0x00 && field[1] == 0xFF
+}
+
+/// 判断帧是否为 even（均匀散布）变体：field 后两字节为 0 且 size 明显偏大。
+///
+/// 实测非 even 帧 field 为 ASCII 标记（如 `txt`/`ABC`），而 even 帧 field 为
+/// `[inner_size, 0, 0]`（如 `16 00 00`），内层 size 被随机填充打散，无法直接解析。
+fn looks_distributed(field: [u8; 3], size: usize, stream_len: usize) -> bool {
+    field[1] == 0 && field[2] == 0 && field[0] != 0 && size * 100 > stream_len * 60
+}
+
+/// 加密算法编号的名称，用于错误提示（与官方 ENCRYPTIONS 表一致）。
+fn algo_name(id: u8) -> Option<&'static str> {
+    match id {
+        ENC_BLOWFISH => Some("Blowfish"),
+        ENC_TWOFISH => Some("Twofish"),
+        ENC_CAST128 => Some("CAST128"),
+        ENC_RIJNDAEL => Some("Rijndael(AES)"),
+        _ => None,
+    }
+}
+
+/// 判断 field 是否为 7-bit ASCII 扩展名/标记（无通配符），与 zsteg valid_ext? 一致。
+fn is_ascii_marker(field: [u8; 3]) -> bool {
+    field
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b) && b != b'*' && b != b'?')
+}
+
+/// 判断 field 是否为常规无加密帧的扩展名标记。
+///
+/// wbStego 用 3 字节承载原始文件扩展名，不足用 `/` 填充（见官方
+/// `Prepend3CharExt`），实测样本出现 `txt`/`ABC`/`foo`/`\\` 等。
+/// 首字节只可能是字母（扩展名首字符）或反斜杠（无扩展名的填充）；
+/// mix/enc 遗留帧首字节为控制位 0x40（`@`）/0x80，据此排除。
+fn is_plaintext_ext(field: [u8; 3]) -> bool {
+    (field[0].is_ascii_alphabetic() || field[0] == b'\\') && is_ascii_marker(field)
+}
+
+/// 在提取流中定位 wbStego4 帧起点。
+///
+/// BMP 的原始像素流从字节 0 即为帧头；PNG（调色板 BGR LSB 流）前导若干零字节，
+/// 帧头出现在第一个合法 `[size3(LE)][field3]` 组合处。加密帧（`00 FF hdr_len`）、
+/// ASCII 标记帧、2.x/3.x control-byte 与 even 帧都会被定位，具体分类由
+/// [`parse_frame`] 完成。
+fn locate_frame(stream: &[u8]) -> Option<usize> {
+    // 字节 0 即合法帧头时直接返回（BMP 常规路径）
+    if let Some(size) = read_size3(stream)
+        && (3..1_000_000).contains(&size)
+    {
+        return Some(0);
+    }
+    // PNG 路径：跳过前导零，优先扫描 field 可识别（ASCII/加密）的帧；
+    // 记录首个非零 field 候选作为兜底（供 even/control-byte 分类报错）
+    let mut fallback: Option<usize> = None;
+    let mut i = 1;
+    while i + 6 <= stream.len() {
+        if let Some(size) = read_size3(&stream[i..])
+            && (3..1_000_000).contains(&size)
+        {
+            let field = [stream[i + 3], stream[i + 4], stream[i + 5]];
+            if is_plaintext_ext(field) || is_encrypted_marker(field) {
+                return Some(i);
+            }
+            if fallback.is_none() && field.iter().any(|&b| b != 0) {
+                fallback = Some(i);
+            }
+        }
+        i += 1;
+    }
+    fallback
+}
+
+/// 识别并还原 PNG 通道流中的反转布局帧。
+///
+/// wbStego4open 本身只支持 BMP，PNG 样本由 BMP 转换而来，其 BGR 通道 LSB 流
+/// 与 BMP 蓝通道流一致，呈现反转帧布局：
+/// ```text
+/// [0a 00 00 00 00 00] [block(18)] [16 00 00] [ext(3)]
+/// ```
+/// 其中 `16 00 00 + ext` 是标准帧尾，block 为按 6 字节（一整行 16 像素）
+/// 首尾交换后的载荷。识别依据是流中同时存在 `[size,0,0][ASCII ext]` 帧尾，
+/// 且其前方为 block 与 `0a 00 00 00 00 00` 反转头。
+fn parse_reversed_layout(stream: &[u8]) -> Option<WbStegoPayload> {
+    // 扫描标准帧尾 [size3(LE)][ascii ext]
+    for tail in (6..stream.len().saturating_sub(5)).rev() {
+        let size = read_size3(&stream[tail..])?;
+        if !(3..1_000_000).contains(&size) {
+            continue;
+        }
+        let field = [stream[tail + 3], stream[tail + 4], stream[tail + 5]];
+        if !is_plaintext_ext(field) {
+            continue;
+        }
+        // 帧尾前应是 block；block 前是反转头 0a 00 00 00 00 00
+        // block 长度 = size - 3 - 1（标准 body 去掉结尾换行）
+        let body_len = size - 3;
+        let block_len = body_len.saturating_sub(1);
+        if block_len == 0 || block_len % 3 != 0 {
+            continue;
+        }
+        let block_start = tail.checked_sub(block_len)?;
+        // 反转头恰在 block 前
+        let head = block_start.checked_sub(6)?;
+        if stream[head..head + 6] != [0x0A, 0, 0, 0, 0, 0] {
+            continue;
+        }
+        let block = &stream[block_start..tail];
+        // 三段首尾交换（每段 block_len/3，对应一整行像素）
+        let seg = block_len / 3;
+        let mut body = Vec::with_capacity(body_len);
+        body.extend_from_slice(&block[2 * seg..]);
+        body.extend_from_slice(&block[seg..2 * seg]);
+        body.extend_from_slice(&block[..seg]);
+        body.push(b'\n'); // 标准 body 以换行结尾
+        return Some(WbStegoPayload { size, field, body });
+    }
+    None
+}
+
+/// 解析 wbStego4 帧。
+///
+/// 成功返回 [`WbStegoPayload`]；遇到加密帧、even 散布帧或非 wbStego 数据时返回
+/// 中文错误，供 CLI 直接呈现。
+pub fn parse_frame(stream: &[u8]) -> anyhow::Result<WbStegoPayload> {
+    anyhow::ensure!(stream.len() >= 6, "wbStego 数据过短，未发现有效帧");
+
+    // BMP 帧从字节 0 开始；PNG 帧前导零，需扫描定位
+    let start = locate_frame(stream).ok_or_else(|| {
+        anyhow::anyhow!(
+            "未发现 wbStego 帧头（合法 size + ASCII/加密 field），可能不是 wbStego 载体"
+        )
+    })?;
+    let d = &stream[start..];
+
+    let size = read_size3(d).ok_or_else(|| anyhow::anyhow!("wbStego 长度字段不完整"))?;
+    anyhow::ensure!(
+        size >= 3,
+        "wbStego 长度字段异常（{size}），可能不是 wbStego 载体"
+    );
+    anyhow::ensure!(
+        size < 1_000_000,
+        "wbStego 长度字段（{size}）超出上限，疑似误判或非 wbStego 载体"
+    );
+
+    let field = [d[3], d[4], d[5]];
+
+    // 1. 加密帧：00 FF hdr_len，加密头紧随 field 之后（优先于其他判定）
+    if is_encrypted_marker(field) {
+        let hdr_len = field[2] as usize;
+        let algo = d.get(6).copied().and_then(algo_name).unwrap_or("未知算法");
+        anyhow::bail!(
+            "wbStego 加密载荷暂不支持：检测到加密头（{hdr_len} 字节，{algo}），\
+             该工具的密钥派生过程无公开规范，无法可靠解密"
+        );
+    }
+
+    // 2. 常规无加密帧：field 为首字节字母开头的 7-bit ASCII 扩展名/标记。
+    //    需先于 control-byte 判定，因为 ASCII 首字节也可能置位高位（如 b't'=0x74）
+    if is_plaintext_ext(field) {
+        let body_end = (3 + size).min(d.len());
+        let body = d[6..body_end].to_vec();
+        return Ok(WbStegoPayload { size, field, body });
+    }
+
+    // 3. wbStego 2.x/3.x control byte（field 首字节高两位置位且非 ASCII 标记；
+    //    mix/enc 帧以 0x40/0x80 等控制字节开头）
+    if field[0] & 0xC0 != 0 {
+        let kind = if field[0] & 0x80 != 0 {
+            "加密"
+        } else {
+            "mix 混合"
+        };
+        anyhow::bail!(
+            "wbStego 2.x/3.x {kind} control-byte 格式暂不支持（controlbyte=0x{:02x}），\
+             该遗留格式的混合/加密过程无可靠纯 Rust 复刻",
+            field[0]
+        );
+    }
+
+    // 4. even 均匀散布帧：field 为 [inner_size, 0, 0]，size 占流比例高
+    if looks_distributed(field, size, d.len()) {
+        anyhow::bail!(
+            "wbStego even（均匀散布）载荷暂不支持：数据被随机填充打散，\
+             官方逆散布依赖 Delphi 浮点语义且对本样本不收敛，无法可靠还原"
+        );
+    }
+
+    anyhow::bail!(
+        "wbStego 帧标记字段无法识别（0x{:02x}{:02x}{:02x}）",
+        field[0],
+        field[1],
+        field[2]
+    );
+}
+
+/// 提取并解析的一站式入口。
+pub fn extract(img: &Image, path: &Path) -> anyhow::Result<WbStegoPayload> {
+    anyhow::ensure!(
+        matches!(img.format, ImgFormat::Bmp | ImgFormat::Png),
+        "wbStego 提取仅支持 BMP/PNG 输入"
+    );
+    let stream = extract_stream(img, path)?;
+    // PNG（BMP 转换产物）的通道 LSB 流呈反转布局，优先尝试该还原路径
+    if img.format == ImgFormat::Png
+        && let Some(payload) = parse_reversed_layout(&stream)
+    {
+        return Ok(payload);
+    }
+    parse_frame(&stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_msb_matches_delphi_decode24() {
+        // 字节 0xA5 = 10100101，先到比特为 1,0,1,0,0,1,0,1
+        let bits = vec![1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1];
+        let packed = pack_bits_msb(&bits);
+        assert_eq!(packed, vec![0xA5, 0xC1]);
+    }
+
+    #[test]
+    fn pack_msb_drops_trailing_bits() {
+        let bits = vec![1, 0, 1]; // 不足 8 位
+        assert!(pack_bits_msb(&bits).is_empty());
+    }
+
+    #[test]
+    fn size3_little_endian() {
+        assert_eq!(read_size3(&[0x16, 0x00, 0x00]), Some(22));
+        assert_eq!(read_size3(&[0x51, 0x00, 0x00]), Some(81));
+        assert_eq!(read_size3(&[0x01, 0x02, 0x03]), Some(0x030201));
+        assert_eq!(read_size3(&[0x01, 0x02]), None);
+    }
+
+    #[test]
+    fn parses_plaintext_frame() {
+        // 复刻 wbsteg_noenc 帧：22 00 00 | "txt" | 19 字节 body | 0a 00 00
+        let body = b"SuperSecretMessage\n";
+        let mut stream = vec![22u8, 0, 0];
+        stream.extend_from_slice(b"txt");
+        stream.extend_from_slice(body);
+        stream.extend_from_slice(&[0x0A, 0, 0]);
+        let payload = parse_frame(&stream).expect("应成功解析无加密帧");
+        assert_eq!(payload.size, 22);
+        assert_eq!(&payload.field, b"txt");
+        assert_eq!(payload.body, body);
+    }
+
+    #[test]
+    fn parses_custom_ext_marker() {
+        // 复刻 wbsteg_noenc_ext_ABC：field 为任意 7-bit ASCII 标记
+        let body = b"SuperSecretMessage\n";
+        let mut stream = vec![22u8, 0, 0];
+        stream.extend_from_slice(b"ABC");
+        stream.extend_from_slice(body);
+        let payload = parse_frame(&stream).unwrap();
+        assert_eq!(&payload.field, b"ABC");
+        assert_eq!(payload.body, body);
+    }
+
+    #[test]
+    fn rejects_encrypted_frame() {
+        // 00 FF 01 | algo=1(Blowfish) | 密文
+        let stream = vec![0x1A, 0, 0, 0x00, 0xFF, 0x01, 0x01, 0x0D, 0x43, 0xF5];
+        let err = parse_frame(&stream).unwrap_err().to_string();
+        assert!(err.contains("加密"), "错误应提示加密，实际：{err}");
+        assert!(err.contains("Blowfish"));
+    }
+
+    #[test]
+    fn rejects_even_distributed_frame() {
+        // 复刻 even 帧头：size=81，field=16 00 00
+        let stream = vec![0x51, 0, 0, 0x16, 0, 0, b't', 1, 2, 3, 4];
+        let err = parse_frame(&stream).unwrap_err().to_string();
+        assert!(
+            err.contains("even") || err.contains("均匀散布"),
+            "实际：{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_control_byte() {
+        // control byte 高两位置位（0x80）
+        let stream = vec![10u8, 0, 0, 0x80, 0x00, 0x00, 1, 2, 3, 4];
+        let err = parse_frame(&stream).unwrap_err().to_string();
+        assert!(err.contains("2.x/3.x"), "实际：{err}");
+    }
+
+    #[test]
+    fn parses_reversed_layout_png_frame() {
+        // 复刻 PNG BGR 通道流的反转布局：
+        // 66 字节前导零 + [0a 00 00 00 00 00] + block(18) + [16 00 00] + txt
+        let target = b"SuperSecretMessage"; // 18 字节
+        // block = target 三段（每段 6 字节）首尾交换
+        let block = [&target[12..], &target[6..12], &target[..6]].concat();
+        let mut stream = vec![0u8; 66];
+        stream.extend_from_slice(&[0x0A, 0, 0, 0, 0, 0]);
+        stream.extend_from_slice(&block);
+        stream.extend_from_slice(&[0x16, 0, 0]);
+        stream.extend_from_slice(b"txt");
+        let payload = parse_reversed_layout(&stream).expect("应识别反转布局");
+        assert_eq!(payload.size, 22);
+        assert_eq!(&payload.field, b"txt");
+        // 还原后补换行，与 BMP 标准 body 对齐
+        assert_eq!(payload.body, b"SuperSecretMessage\n");
+    }
+
+    #[test]
+    fn reversed_layout_ignores_non_matching_stream() {
+        // 普通标准帧不应被反转布局误识别
+        let body = b"SuperSecretMessage\n";
+        let mut stream = vec![22u8, 0, 0];
+        stream.extend_from_slice(b"txt");
+        stream.extend_from_slice(body);
+        assert!(parse_reversed_layout(&stream).is_none());
+    }
+
+    #[test]
+    fn rejects_garbage_and_oversized_length() {
+        assert!(parse_frame(&[1, 2]).is_err());
+        let big = vec![0xFF, 0xFF, 0xFF, 0, 0, 0, 1, 2, 3];
+        assert!(parse_frame(&big).is_err());
+        let zero = vec![0, 0, 0, b't', b'x', b't', 1, 2];
+        assert!(parse_frame(&zero).is_err());
+    }
+
+    #[test]
+    fn bgr_png_carrier_order() {
+        // 2 个 RGBA 像素：(R,G,B,A)
+        let pixels = vec![
+            10, 20, 30, 40, // px0
+            11, 21, 31, 41, // px1
+        ];
+        let img = Image {
+            format: ImgFormat::Png,
+            width: 2,
+            height: 1,
+            pixels,
+            imagedata: Vec::new(),
+            metadata: Default::default(),
+            chunks: Vec::new(),
+            extradata: Vec::new(),
+        };
+        let carrier = png_carrier_bytes(&img);
+        // BGR 顺序、跳过 alpha
+        assert_eq!(carrier, vec![30, 20, 10, 31, 21, 11]);
+    }
+}

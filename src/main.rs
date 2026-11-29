@@ -1,5 +1,6 @@
 use clap::{ArgAction, Parser, ValueEnum};
 use colored::*;
+use std::io::Write;
 use std::path::PathBuf;
 
 mod opts;
@@ -19,6 +20,7 @@ mod pngcrack;
 mod result;
 use result::DetectResult;
 mod strings;
+mod wbstego;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, ValueEnum)]
 enum BitOrder {
@@ -182,6 +184,14 @@ struct Cli {
     #[arg(long = "jsteg-out")]
     jsteg_out: Option<PathBuf>,
 
+    /// wbStego4 隐写载荷提取（仅 BMP/PNG，无加密帧）
+    #[arg(long = "wbstego-extract", action = ArgAction::SetTrue)]
+    wbstego_extract: bool,
+
+    /// 将 wbStego 提取的载荷写入该文件（配合 --wbstego-extract）
+    #[arg(long = "wbstego-out")]
+    wbstego_out: Option<PathBuf>,
+
     /// JPEG DCT 域隐写盲检测（F5/steghide 启发式评分，仅 JPEG）
     #[arg(long = "jpeg-stego", action = ArgAction::SetTrue)]
     jpeg_stego: bool,
@@ -242,6 +252,11 @@ fn main() -> anyhow::Result<()> {
     // JPEG JSteg（DCT 域 LSB）检测与提取
     if cli.jsteg {
         return run_jsteg(&cli);
+    }
+
+    // wbStego4 载荷提取（BMP/PNG 像素 LSB，独立模式）
+    if cli.wbstego_extract {
+        return run_wbstego_extract(&cli);
     }
 
     // JPEG DCT 域隐写盲检测（F5/steghide）
@@ -429,6 +444,65 @@ fn run_crack(cli: &Cli) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// wbStego4 隐写载荷提取（BMP/PNG）。
+///
+/// 仅支持无加密、非 even（均匀散布）帧；加密与 even 样本返回明确中文错误，
+/// 避免输出不可靠的猜测性明文。
+fn run_wbstego_extract(cli: &Cli) -> anyhow::Result<()> {
+    let raw = std::fs::read(&cli.input)?;
+    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // PNG：格式放行，具体解码在 imageio 内完成
+    } else if !raw.starts_with(b"BM") {
+        anyhow::bail!("--wbstego-extract 仅支持 BMP/PNG 输入（缺少 BM/PNG 魔数）");
+    }
+
+    let img = imageio::Image::load(&cli.input)?;
+    let payload = wbstego::extract(&img, &cli.input)?;
+
+    // field 为 7-bit ASCII 扩展名/标记（加密与 even 已在 parse_frame 拦截）
+    let marker = String::from_utf8_lossy(&payload.field);
+    println!(
+        "{}",
+        format!(
+            "[+] wbStego 帧：size={} 标记={:?} 载荷 {} 字节",
+            payload.size,
+            marker,
+            payload.body.len()
+        )
+        .bright_green()
+    );
+    let preview = payload
+        .body
+        .iter()
+        .take(200)
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect::<String>();
+    println!("{}", format!("    明文预览: {preview}").bright_black());
+
+    if let Some(out_path) = &cli.wbstego_out {
+        std::fs::write(out_path, &payload.body)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节载荷写入 {}",
+                payload.body.len(),
+                out_path.display()
+            )
+            .bright_black()
+        );
+    } else {
+        // 未指定输出文件时直接打印原始载荷，便于管道处理
+        std::io::stdout().write_all(&payload.body)?;
+    }
+    Ok(())
 }
 
 /// 元数据检查：输出 PNG 文本块与 JPEG EXIF/XMP/COM 等结构化标签
