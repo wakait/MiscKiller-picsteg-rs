@@ -125,6 +125,30 @@ jobs:
             done)
           done
 
+      - name: 组装 Windows 开箱即用压缩包
+        run: |
+          set -euo pipefail
+          PKG="misc_killer_picsteg_rs-windows-portable"
+          STAGE="pkgroot/$PKG"
+          mkdir -p "$STAGE/images" "$STAGE/results"
+          # 主程序重命名为固定短名，与 bat 中的 EXE 变量一致
+          cp "artifacts/misc_killer_picsteg_rs-windows-x86_64.exe/misc_killer_picsteg_rs-windows-x86_64.exe" \
+             "$STAGE/misc_killer_picsteg_rs.exe"
+          # 分发模板（bat / wordlist / 说明 / 目录占位），bat 已由 .gitattributes 固定 CRLF
+          cp dist/windows/一键分析.bat "$STAGE/"
+          cp dist/windows/功能菜单.bat "$STAGE/"
+          cp dist/windows/wordlist.txt "$STAGE/"
+          cp dist/windows/使用说明.txt "$STAGE/"
+          cp dist/windows/images/把图片放在这里.txt "$STAGE/images/"
+          cp dist/windows/results/结果保存在这里.txt "$STAGE/results/"
+          # 打包为 zip（仓库内自带 zip，无需额外依赖）
+          cd pkgroot
+          zip -r "../$PKG.zip" "$PKG"
+          cd ..
+          # 整包校验和
+          sha256sum "$PKG.zip" > "$PKG.zip.sha256"
+          ls -lh "$PKG.zip" "$PKG.zip.sha256"
+
       - name: 创建发布并上传附件
         uses: softprops/action-gh-release@v3
         with:
@@ -133,5 +157,7 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/*/*
+            misc_killer_picsteg_rs-windows-portable.zip
+            misc_killer_picsteg_rs-windows-portable.zip.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
