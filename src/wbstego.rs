@@ -28,8 +28,9 @@
 //! 对应 `TDataFile.Distribute`：按 `spacing = avail/(inner+5)-1` 的 Bresenham 式
 //! 浮点累加在帧中插入随机字节做均匀散布。实证逆散布选择保留位置时**不读取随机
 //! 填充内容**，只依赖 spacing/error 状态序列；且内层 3 字节长度前缀不参与状态机。
-//! 具体确定性实现与逐字节实证见 [`crate::wbstegoeven`]，无加密 even 帧可完整还原
-//! （`txt` + 正文）。加密 even 帧（先 Crypt/mix 再散布）本轮不在范围，识别后报错。
+//! 具体确定性实现与逐字节实证见 [`crate::wbstegoeven`]。逆散布得到的是完整内层帧，
+//! 因此明文 even 与加密 even（Crypt/mix 后再散布、4.x 块加密后再散布）都会继续
+//! 走下方对应的解密通路，加密 even 需提供口令。
 //!
 //! ## 4.x 块加密帧（`00 FF 01 <algo>`）
 //! 算法编号 1=Blowfish、2=Twofish、3=CAST128、4=Rijndael，规格来自官方
@@ -55,7 +56,6 @@ pub const ENC_BLOWFISH: u8 = 1;
 pub const ENC_TWOFISH: u8 = 2;
 pub const ENC_CAST128: u8 = 3;
 pub const ENC_RIJNDAEL: u8 = 4;
-
 /// 提取结果：解析后的 wbStego4 帧。
 #[derive(Debug, Clone)]
 pub struct WbStegoPayload {
@@ -402,7 +402,8 @@ pub fn crack(img: &Image, path: &Path, wordlist: &Path) -> anyhow::Result<Option
     }
     if crate::wbstegoeven::looks_like_even_frame(&stream) {
         anyhow::bail!(
-            "该载体是 wbStego even（均匀散布）帧，无需口令即可还原：请改用 --wbstego-extract"
+            "该载体是 wbStego even（均匀散布）帧：无加密 even 请直接用 --wbstego-extract；\
+             加密 even 请用 --wbstego-extract --wbstego-password <口令>（even 帧暂不支持字典爆破）"
         );
     }
 
@@ -584,13 +585,26 @@ fn parse_reversed_layout(stream: &[u8]) -> Option<WbStegoPayload> {
     None
 }
 
-/// 解析 wbStego4 帧。
+/// 解析 wbStego 帧。
 ///
 /// 无加密帧直接还原；`00 FF 01 <算法>` 加密帧在提供 `password` 时按算法解密
 /// （解密结果前 3 字节为扩展名标记）；2.x/3.x control-byte 帧在提供 `password`
 /// 时交由 [`crate::wbstego_legacy`] 按 Crypt→Unmix→ExtractPassword 顺序解密；
-/// even 散布帧返回中文错误，供 CLI 直接呈现。
+/// even 均匀散布帧先逆散布，再对还原出的内层帧按上述规则递归解析（加密 even
+/// 同样支持，需提供口令）。
 pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbStegoPayload> {
+    parse_frame_impl(stream, password, true)
+}
+
+/// [`parse_frame`] 的内部实现。
+///
+/// `allow_even` 仅最外层为 `true`：even 帧逆散布后会递归解析内层帧，此时禁止
+/// 再次命中 even 分支，避免恶意构造的嵌套散布导致无限递归。
+fn parse_frame_impl(
+    stream: &[u8],
+    password: Option<&str>,
+    allow_even: bool,
+) -> anyhow::Result<WbStegoPayload> {
     anyhow::ensure!(stream.len() >= 6, "wbStego 数据过短，未发现有效帧");
 
     // BMP 帧从字节 0 开始；PNG 帧前导零，需扫描定位
@@ -689,34 +703,20 @@ pub fn parse_frame(stream: &[u8], password: Option<&str>) -> anyhow::Result<WbSt
     //    逆散布不依赖随机填充内容，只靠 spacing/error 状态序列（见 wbstegoeven 模块）。
     //    入参 data 需剥离外层 3 字节 size；avail 为完整 LSB 流长度（BMP 时 d 即整流）。
     if looks_distributed(field, size, d.len()) {
+        anyhow::ensure!(
+            allow_even,
+            "wbStego even 帧嵌套（逆散布结果仍是 even 帧），数据异常"
+        );
         let data_end = (3 + size).min(d.len());
         let recovered = crate::wbstegoeven::undistribute(&d[3..data_end], stream.len() - start)?;
-        // recovered = [inner_size3(LE)][ext3][body...]，inner_size 含其自身 3 字节前缀
+        // 逆散布结果是完整内层帧 [inner_size3(LE)][field...]：明文帧 field 为扩展名
+        // 标记，加密帧为 00 FF 头或 control byte。递归解析即可复用三条解密通路。
         anyhow::ensure!(
             recovered.len() >= 6,
             "even 逆散布结果过短（{} 字节），数据可能损坏",
             recovered.len()
         );
-        let ext = [recovered[3], recovered[4], recovered[5]];
-        // 加密 even（先 Crypt/mix 再散布）逆散布后 ext 是控制/加密字节而非 ASCII
-        // 扩展名标记（实测 0x40/0x80/0xC0 或 00 FF 加密头）。本轮只支持无加密 even，
-        // 此处显式拦截，避免把乱码当明文输出。
-        if !is_plaintext_ext(ext) {
-            anyhow::bail!(
-                "wbStego 加密 even（均匀散布）载荷暂不支持：逆散布后扩展名标记为 \
-                 0x{:02x}{:02x}{:02x}（非 ASCII），需先解密再逆散布",
-                ext[0],
-                ext[1],
-                ext[2]
-            );
-        }
-        let body = recovered[6..].to_vec();
-        return Ok(WbStegoPayload {
-            size,
-            field: ext,
-            body,
-            suspicious: false,
-        });
+        return parse_frame_impl(&recovered, password, false);
     }
 
     anyhow::bail!(
@@ -839,16 +839,39 @@ mod tests {
     }
 
     #[test]
-    fn rejects_encrypted_even_distributed_frame() {
-        // 加密 even 帧：逆散布后 ext 首字节为控制位 0x40（非 ASCII 扩展名标记），
-        // 必须明确报错而非输出乱码。用真实 mix even 样本验证。
+    fn decrypts_mix_even_frame_with_password() {
+        // 加密 even（先 mix 再散布）：逆散布后按 legacy control-byte 通路解密。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("samples/wbstego/wbsteg_mix_pass_1_even.bmp");
+        let img = crate::imageio::Image::load(&path).expect("加载 mix even 样本");
+        let stream = extract_stream(&img, &path).expect("提取 LSB 流");
+        let payload = parse_frame(&stream, Some("1")).expect("mix even 帧应可解密");
+        assert_eq!(&payload.field, b"txt");
+        assert_eq!(&payload.body, b"SuperSecretMessage\n");
+    }
+
+    #[test]
+    fn decrypts_rijndael_even_frame_with_password() {
+        // 加密 even（4.x Rijndael 后再散布）：逆散布后按 00 FF 加密帧通路解密。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("samples/wbstego/wbsteg_rijndael_pass_pass_even.bmp");
+        let img = crate::imageio::Image::load(&path).expect("加载 Rijndael even 样本");
+        let stream = extract_stream(&img, &path).expect("提取 LSB 流");
+        let payload = parse_frame(&stream, Some("pass")).expect("Rijndael even 帧应可解密");
+        assert_eq!(&payload.field, b"txt");
+        assert_eq!(&payload.body, b"SuperSecretMessage\n");
+    }
+
+    #[test]
+    fn encrypted_even_frame_requires_password() {
+        // 加密 even 帧缺少口令时必须明确要求 --wbstego-password，而非输出乱码。
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("samples/wbstego/wbsteg_mix_pass_1_even.bmp");
         let img = crate::imageio::Image::load(&path).expect("加载加密 even 样本");
         let stream = extract_stream(&img, &path).expect("提取 LSB 流");
         let err = parse_frame(&stream, None).unwrap_err().to_string();
         assert!(
-            err.contains("加密 even") || err.contains("均匀散布"),
+            err.contains("口令") || err.contains("password"),
             "实际：{err}"
         );
     }

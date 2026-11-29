@@ -25,7 +25,7 @@
 | steghide 口令爆破/提取 | stegseek | magic 快速校验字典攻击（MD5+LCG）还原候选口令；并可用口令完整提取（Selector 置换 + AES-256-CBC + zlib） |
 | JPEG JSteg 提取 | jsteg | 读取量化 DCT 交流系数的 LSB，确定性提取 JSteg 隐写载荷 |
 | JPEG DCT 盲检测 | steghide/F5 分析 | 基于校准攻击的启发式评分，研判 F5/steghide 等对卡方免疫的算法 |
-| wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破、even 均匀散布帧逆散布 |
+| wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破、even 均匀散布帧逆散布（含加密 even） |
 | F5 载荷提取/爆破 | F5 | 复刻 Java 参考实现的洗牌置换、矩阵编码与 shrinkage，按口令确定性提取 JPEG 载荷，并支持口令字典爆破 |
 | Camouflage 隐藏文件还原 | Camouflage | 解析 PNG IEND 之后的附加数据，内置官方密钥流，还原隐藏文件、文件名、版本与口令 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
@@ -249,7 +249,7 @@ wbStego 是一款 Delphi 编写的经典隐写工具，把任意文件藏进 BMP
 - **wbStego4 帧**：`[3 字节小端 size][3 字节字段][size-3 字节载荷]`。3 字节字段在无加密时是原始文件扩展名/标记（如 `txt`、`ABC`、`foo`，无扩展名时用 `/`/`\` 填充）；帧末另有 3 字节内层 size。
 - **PNG 差异**：wbStego4open 本身只写 BMP，PNG 样本是 BMP 转换产物。其调色板 BGR 通道（跳过 alpha）的 LSB 流与 BMP 蓝通道一致，呈反转帧布局，工具会自动识别并按行（6 字节块）还原载荷。
 - **加密帧（4.x 块加密）**：字段为 `00 FF 01`，紧随 1 字节算法编号（1=Blowfish、2=Twofish、3=CAST128、4=Rijndael）。密钥为 `SHA-1(口令)` 20 字节；CAST128 取前 16 字节，Twofish/Rijndael 右侧补零到 24 字节（分别为 192-bit Twofish 与 AES-192），Blowfish 直接使用 20 字节。官方二进制以 DCPCrypt 的 `DCP1COMPAT` 兼容模式编译，无显式 IV 时链值初值为 `E(0xFF^block)`；整块走标准 CBC，尾部不足一块时按 DCPCrypt 特有的 `E(CV)` 异或处理。加密前官方必先预置 3 字节扩展名，故解密结果前 3 字节即原始扩展名标记。
-- **even（均匀散布）帧**：对应官方「Distribute data evenly」选项，按 `spacing = avail/(inner+5)-1` 的浮点 Bresenham 间距在帧中插入随机字节。实证逆散布选择保留位置时**不读取随机填充内容**，只依赖 spacing/error 状态序列，且内层 3 字节长度前缀不参与状态机，因此**无加密 even 帧可确定性还原**（4 个真实样本逐字节验证）。加密 even（先 Crypt/mix 再散布）逆散布后扩展名标记为控制/加密字节而非 ASCII，工具识别后明确报错，不输出乱码。
+- **even（均匀散布）帧**：对应官方「Distribute data evenly」选项，按 `spacing = avail/(inner+5)-1` 的浮点 Bresenham 间距在帧中插入随机字节。实证逆散布选择保留位置时**不读取随机填充内容**，只依赖 spacing/error 状态序列，且内层 3 字节长度前缀不参与状态机，因此**无加密 even 帧可确定性还原**（4 个真实样本逐字节验证）。加密 even（先 Crypt/mix 或 4.x 块加密再散布）逆散布后得到完整内层帧，工具会继续按对应加密通路解密，需提供 `--wbstego-password`。
 - **2.x/3.x control-byte / mix 遗留帧**：`[size3][control][ext3][body]`，`size` 含 control 字节（如 size=23=1+3+19）。control byte 的 bit7 为 Crypt（BBS 密钥流 XOR，复刻 `MLKBBSGenerator.pas` 的 32 位有符号回绕语义）、bit6 为 Mix（按口令做矩阵转置逆混合）、bit0 与口令奇偶校验联动决定 transmit（嵌入口令的剥离）。解密顺序严格对照 `TEncryptedDataFile.Decrypt`：Crypt → Unmix → ExtractPassword，需要 `--wbstego-password`。
 
 ```bash
@@ -273,6 +273,9 @@ misc_killer_picsteg_rs --wbstego-crack --wordlist 字典.txt --wbstego-out paylo
 
 # even 均匀散布帧（无加密）：直接 --wbstego-extract 即可确定性逆散布还原
 misc_killer_picsteg_rs --wbstego-extract 散布.bmp
+
+# 加密 even 帧（先去 Crypt/mix 或 4.x 块加密、再散布）：逆散布后自动解密，需提供口令
+misc_killer_picsteg_rs --wbstego-extract --wbstego-password 口令 加密散布.bmp
 ```
 
 输出示例：
@@ -283,7 +286,7 @@ misc_killer_picsteg_rs --wbstego-extract 散布.bmp
 [i] 已将 19 字节载荷写入 payload.bin
 ```
 
-> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。`--wbstego-crack` 会自动识别帧类型：4.x 块加密帧走算法解密，2.x/3.x control-byte legacy 帧走 BBS/mix 判定（裸控制字节守卫可排除 `wbsteg_enc_pass_pass.bmp` 这类伪弱命中）。无加密 even 均匀散布帧可经 `--wbstego-extract` 确定性逆散布还原；**加密 even（先加密再散布）暂不支持**，识别后明确报错。2.x/3.x legacy 帧的 mix 路径已用真实样本逐字节验证；Crypt 路径按官方 `MLKBBSGenerator` 的 32 位有符号语义复刻，但对更早版本生成的样本不保证兼容——例如仓库样本 `wbsteg_enc_pass_pass.bmp` 反推可知其密钥流尾部存在长程常量，任何 BBS 变体都不可能产生，故该样本并非由 4.3open 的 MLKBBS 生成；工具对它会照实给出帧结构与正文解析结果，但不伪造明文断言。
+> **能力边界**：加密帧目前支持 4.x 的 Blowfish/Twofish/CAST128/Rijndael 四种算法，需已知口令或使用 `--wbstego-crack` 字典爆破。该格式**没有校验和或认证码**：错误口令先由「解密结果前 3 字节必须是合法扩展名标记」排除约 97%，未排除者还会检查正文可打印比例与已知文件魔数（png/jpg/gif/bmp/zip/rar/pdf）——强命中要求魔数匹配或正文高度可打印，弱命中会明确标注"仍可能误判"，工具无法在数学上强证明口令唯一。`--wbstego-crack` 会自动识别帧类型：4.x 块加密帧走算法解密，2.x/3.x control-byte legacy 帧走 BBS/mix 判定（裸控制字节守卫可排除 `wbsteg_enc_pass_pass.bmp` 这类伪弱命中）。无加密 even 均匀散布帧可经 `--wbstego-extract` 确定性逆散布还原；加密 even（先加密再散布）逆散布后会继续走对应的 legacy/4.x 解密通路，需提供口令，缺少口令时明确提示。2.x/3.x legacy 帧的 mix 路径已用真实样本逐字节验证；Crypt 路径按官方 `MLKBBSGenerator` 的 32 位有符号语义复刻，但对更早版本生成的样本不保证兼容——例如仓库样本 `wbsteg_enc_pass_pass.bmp` 反推可知其密钥流尾部存在长程常量，任何 BBS 变体都不可能产生，故该样本并非由 4.3open 的 MLKBBS 生成；工具对它会照实给出帧结构与正文解析结果，但不伪造明文断言。
 
 ## Camouflage 隐藏文件还原
 
