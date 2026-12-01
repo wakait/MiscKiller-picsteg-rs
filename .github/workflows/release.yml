@@ -136,6 +136,7 @@ jobs:
              "$STAGE/misc_killer_picsteg_rs.exe"
           # 分发模板（bat / wordlist / 说明 / 目录占位），bat 已由 .gitattributes 固定 CRLF
           cp dist/windows/一键分析.bat "$STAGE/"
+          cp dist/windows/一键批量分析.bat "$STAGE/"
           cp dist/windows/功能菜单.bat "$STAGE/"
           cp dist/windows/wordlist.txt "$STAGE/"
           cp dist/windows/使用说明.txt "$STAGE/"
