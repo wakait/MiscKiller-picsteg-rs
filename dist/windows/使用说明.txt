@@ -36,7 +36,11 @@
       wordlist.txt 做字典爆破，也可输入你自己字典的完整路径；
     - stegpy 若样本未加密，在口令提示处直接回车即可；
     - OutGuess 用默认 key 时直接回车；样本若用 outguess -e 生成，
-      在 ECC 提示处输入 y。
+      在 ECC 提示处输入 y；
+    - OutGuess 第二数据集：用第二 key 再运行一次 [20]，官方用 -E
+      生成时 ECC 选 y；需要一次导出两份时用命令行
+      --outguess-second-key / --outguess-second-out
+      （--outguess-derive N 对应官方 -x）。
 
 【菜单功能编号对照】
   1  一键综合分析        2  LSB 隐写检测       3  LSB 卡方攻击
@@ -45,7 +49,7 @@
   10 Camouflage 还原     11 wbStego 提取       12 wbStego 字典爆破
   13 JPEG JSteg 提取     14 F5 提取            15 F5 字典爆破
   16 steghide 字典爆破   17 steghide 完整提取  18 JPEG DCT 盲检测
-  19 stegpy 载荷提取     20 OutGuess 载荷提取（JPEG/PNM）
+  19 stegpy 载荷提取     20 OutGuess 载荷提取（JPEG/PNM，主/第二数据集）
 
 【支持的图片与典型能力】
   PNG/BMP：LSB 检测、卡方、位平面、PNG 结构审计、IHDR 宽高爆破、

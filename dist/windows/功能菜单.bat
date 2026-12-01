@@ -40,7 +40,7 @@ echo  [16] steghide password dictionary crack
 echo  [17] steghide full extraction (known password)
 echo  [18] JPEG DCT-domain blind detection (F5/steghide heuristic)
 echo  [19] stegpy payload extract (PNG/BMP/JPEG/GIF/WebP/WAV, optional password)
-echo  [20] OutGuess payload extract (JPEG/PNM, key, optional -e ECC)
+echo  [20] OutGuess payload extract (JPEG/PNM, key/ECC, 1st/2nd dataset)
 echo   [0] Exit
 echo ============================================================
 set /p choice=Enter option number and press Enter:

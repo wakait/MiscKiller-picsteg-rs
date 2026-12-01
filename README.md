@@ -390,6 +390,7 @@ OutGuess 0.2（Niels Provos）是经典的 JPEG DCT / PNM 隐写工具。本工�
 - **迭代器**：`ARC4(MD5("Seeding" || key))` 决定初始位置与跳过步长；头部 4 字节读完后用其中的 16-bit seed 重新加盐，并按剩余载荷长度自适应调整步长。
 - **加密/头部**：头部与载荷分别用 `ARC4(MD5("Encryption" || key))` 异或；头部为 `seed u16 LE + 编码后载荷长度 u16 LE`。
 - **ECC**：官方 `-e` 使用 (23,12,7) Golay 码，每 12 bit 数据编码为 23 bit、可纠正 3 bit 错误；提取时必须加 `--outguess-ecc`。
+- **第二数据集**：官方 `-K/-D` 会在同一载体再嵌入一份数据，并通常用 `-E` Golay 码容忍与第一份数据的锁定位冲突。本工具用 `--outguess-second-key` + `--outguess-second-ecc` 提取第二数据集；`--outguess-derive N` 复刻官方 `-x` 的 key 派生顺序（`key`、`key1` … `keyN`）。只给第二 key 时只提取第二份；同时给 `--outguess-password` 时两份都提取。
 
 ```bash
 # 带 key 的 JPEG 样本
@@ -400,6 +401,16 @@ misc_killer_picsteg_rs --outguess 隐写.ppm
 
 # -e Golay 纠错样本，并将二进制载荷写出
 misc_killer_picsteg_rs --outguess --outguess-password ctfkey --outguess-ecc --outguess-out payload.bin 隐写.jpg
+
+# 只提取第二数据集（官方 -K secondkey -E）
+misc_killer_picsteg_rs --outguess --outguess-second-key secondkey --outguess-second-ecc 双数据集.jpg
+
+# 一次提取两份：主数据集写入 first.bin，第二数据集写入 second.bin
+misc_killer_picsteg_rs --outguess --outguess-password ctfkey --outguess-second-key secondkey \
+  --outguess-second-ecc --outguess-out first.bin --outguess-second-out second.bin 双数据集.jpg
+
+# 第二 key 使用官方 -x 派生（依次尝试 secondkey、secondkey1 … secondkey5）
+misc_killer_picsteg_rs --outguess --outguess-second-key secondkey --outguess-derive 5 --outguess-second-ecc 双数据集.jpg
 ```
 
 输出示例：
@@ -409,7 +420,7 @@ misc_killer_picsteg_rs --outguess --outguess-password ctfkey --outguess-ecc --ou
     明文预览: OUTGUESS_SECRET_PAYLOAD_2026
 ```
 
-> **能力边界**：JPEG 必须是 baseline/extended sequential 的**单扫描** JPEG（OutGuess 的 patched libjpeg 只在该路径回调）；渐进式、算术编码或多扫描 JPEG 会明确报错。PNM 支持 P2/P3/P5/P6，但官方 OutGuess 仅按 `.ppm` 扩展名识别该处理器，PGM 内容需使用 `.ppm` 文件名；官方 0.2 的 PNM 嵌入在默认 foil 模式下会因空函数指针崩溃，生成样本需加 `-F-` 关闭 foil。官方可用 `-D` 嵌入第二个数据集，本工具目前只提取主数据集（`-d`）。OutGuess 载荷本身没有魔数或校验和：错误 key 通常因头部长度越界报错，但也可能解出随机字节，需结合题目上下文研判；`-e` 样本未加 `--outguess-ecc` 时同样可能报错或输出乱码。另需注意：OutGuess 0.2 在最后一个字节可能把迭代器走到可用位末尾之外，官方实现会读取未初始化堆内存（行为未定义）；本工具以 0 补齐，末字节可能与官方 GUI 输出不一致。该功能不挂入 `--analyze`（依赖外部 key，属主动操作）。
+> **能力边界**：JPEG 必须是 baseline/extended sequential 的**单扫描** JPEG（OutGuess 的 patched libjpeg 只在该路径回调）；渐进式、算术编码或多扫描 JPEG 会明确报错。PNM 支持 P2/P3/P5/P6，但官方 OutGuess 仅按 `.ppm` 扩展名识别该处理器，PGM 内容需使用 `.ppm` 文件名；官方 0.2 的 PNM 嵌入在默认 foil 模式下会因空函数指针崩溃，生成样本需加 `-F-` 关闭 foil。第二数据集通常依赖 `-E` Golay 纠错容忍锁定位冲突，未使用 ECC 的第二数据集可能无法嵌入或提取；`--outguess-derive` 与官方 `-x` 一样按候选顺序返回首个通过结构校验的结果，OutGuess 无校验和，非 ECC 场景下的误命中无法完全排除。单独提取第二数据集时也可以直接把它当作主 key：`--outguess-password secondkey --outguess-ecc`（官方检索本身与数据集序号无关）。OutGuess 载荷本身没有魔数或校验和：错误 key 通常因头部长度越界报错，但也可能解出随机字节，需结合题目上下文研判；`-e` 样本未加 `--outguess-ecc` 时同样可能报错或输出乱码。另需注意：OutGuess 0.2 在最后一个字节可能把迭代器走到可用位末尾之外，官方实现会读取未初始化堆内存（行为未定义）；本工具以 0 补齐，末字节可能与官方 GUI 输出不一致。该功能不挂入 `--analyze`（依赖外部 key，属主动操作）。
 
 ## JPEG DCT 域隐写分析
 
@@ -529,7 +540,11 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--outguess` | 启用 OutGuess 0.2 JPEG/PNM 载荷提取（可选 key，支持 `-e` Golay 纠错） |
 | `--outguess-password <key>` | OutGuess 提取 key，缺省为官方默认值 `Default key` |
 | `--outguess-ecc` | 按 `-e` Golay 纠错模式解码（样本用 `outguess -e` 生成时必须指定） |
-| `--outguess-out <路径>` | 将 OutGuess 提取的载荷写入该路径；缺省时打印到 stdout |
+| `--outguess-out <路径>` | 将 OutGuess 主数据集载荷写入该路径；缺省时打印到 stdout |
+| `--outguess-second-key <key>` | 第二数据集 key（官方 `-K`）；只给该 key 时仅提取第二数据集 |
+| `--outguess-second-ecc` | 第二数据集按 `-E` Golay 纠错模式解码（第二数据集通常必须使用） |
+| `--outguess-derive <N>` | 第二数据集 key 派生次数（官方 `-x`：依次尝试 key、key1..keyN，上限 4096） |
+| `--outguess-second-out <路径>` | 将第二数据集载荷写入该路径（配合 `--outguess-second-key`） |
 | `--jpeg-stego` | 启用 JPEG DCT 域 F5/steghide 启发式盲检测 |
 | `--stego-out <路径>` | 将盲检测完整文本报告写入该路径 |
 | `--chi-square` | 启用 PNG/BMP 的 LSB 卡方（chi-square）统计攻击 |
@@ -565,7 +580,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **F5 字典爆破**：逐候选口令复用 F5 提取；错误口令会使头部长度越界或 k 非法而报错，这些候选被跳过，结构通过后再做载荷可打印复核，命中即返回并记录尝试次数。
 - **even 逆散布**：读内层长度 `inner` 与载体容量 `avail`，算 `spacing=avail/(inner+5)-1`；内层 3 字节长度前缀原样保留，对其余字节用 `error` 浮点累加（`error<1` 保留并加 spacing，否则减 1 跳过填充），全程不依赖随机填充内容即可还原原始帧。
 - **stegpy 提取**：PNG/BMP 按 RGB 展平后从首字节 bit4/bit5 读位深，按 `host[i::divisor]` 交错规则逆推消息；JPEG 读取 Y/Cb/Cr 量化 DCT 块，遍历 AC 系数（首系数存位深）；GIF 按调色板索引逐帧解码并复刻透明/处置合成，再把重复颜色索引归一化；WebP 解码为 RGB；WAV 跳过前 10000 字节头部；可选 `salt + Fernet` 解密（PBKDF2-HMAC-SHA256 10 万次派生密钥，HMAC 校验后 AES-128-CBC 解密）。
-- **OutGuess 提取**：JPEG 按 libjpeg MCU 顺序遍历量化 DCT 自然序系数（跳过 0 与 +1）；PNM 直接按行优先取每个图像字节的 LSB。`ARC4(MD5("Seeding"/"Encryption" || key))` 分别驱动位选择迭代器与异或流，头部读出 seed 与载荷长度后重新加盐并按剩余长度自适应调整步长；`-e` 样本按 (23,12,7) Golay 码解码并校验自描述填充。
+- **OutGuess 提取**：JPEG 按 libjpeg MCU 顺序遍历量化 DCT 自然序系数（跳过 0 与 +1）；PNM 直接按行优先取每个图像字节的 LSB。`ARC4(MD5("Seeding"/"Encryption" || key))` 分别驱动位选择迭代器与异或流，头部读出 seed 与载荷长度后重新加盐并按剩余长度自适应调整步长；`-e` 样本按 (23,12,7) Golay 码解码并校验自描述填充。第二数据集用其 key 独立提取，`-x` 派生按 `key`、`key1` … `keyN` 顺序尝试。
 - **Camouflage 还原**：从 PNG 尾部固定偏移读出附加数据起点与密文长度，用内置周期性密钥流做循环 XOR 还原隐藏文件；版本、口令、文件名三个文本字段按「先 0x20 截断、再密钥流前缀 XOR」还原。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 
