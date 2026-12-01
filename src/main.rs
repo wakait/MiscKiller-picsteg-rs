@@ -27,6 +27,7 @@ use result::DetectResult;
 mod camouflage;
 mod f5;
 mod f5crack;
+mod outguess;
 mod steghidecrack;
 mod stegpy;
 mod strings;
@@ -261,6 +262,22 @@ struct Cli {
     #[arg(long = "stegpy-out")]
     stegpy_out: Option<PathBuf>,
 
+    /// OutGuess 0.2 JPEG 隐写提取（可用 key；-e 样本加 --outguess-ecc）
+    #[arg(long = "outguess", action = ArgAction::SetTrue)]
+    outguess: bool,
+
+    /// OutGuess 提取 key（缺省为官方默认值 "Default key"）
+    #[arg(long = "outguess-password")]
+    outguess_password: Option<String>,
+
+    /// 按 -e Golay 纠错模式解码（样本用 outguess -e 生成时必须指定）
+    #[arg(long = "outguess-ecc", action = ArgAction::SetTrue)]
+    outguess_ecc: bool,
+
+    /// 将 OutGuess 提取的载荷写入该路径（配合 --outguess）
+    #[arg(long = "outguess-out")]
+    outguess_out: Option<PathBuf>,
+
     /// JPEG DCT 域隐写盲检测（F5/steghide 启发式评分，仅 JPEG）
     #[arg(long = "jpeg-stego", action = ArgAction::SetTrue)]
     jpeg_stego: bool,
@@ -377,6 +394,11 @@ fn main() -> anyhow::Result<()> {
     // stegpy 图像隐写提取
     if cli.stegpy {
         return run_stegpy(&cli);
+    }
+
+    // OutGuess 0.2 JPEG 隐写提取
+    if cli.outguess {
+        return run_outguess(&cli);
     }
 
     // JPEG DCT 域隐写盲检测（F5/steghide）
@@ -1292,6 +1314,53 @@ fn run_stegpy(cli: &Cli) -> anyhow::Result<()> {
         println!(
             "{}",
             "[i] 载荷为文件，建议用 --stegpy-out <路径> 写出（避免终端二进制污染）".bright_yellow()
+        );
+    } else {
+        std::io::stdout().write_all(&payload.data)?;
+    }
+    Ok(())
+}
+
+/// OutGuess 0.2 JPEG 隐写提取（可选 key 与 Golay ECC 模式）。
+fn run_outguess(cli: &Cli) -> anyhow::Result<()> {
+    let raw = std::fs::read(&cli.input)?;
+    if raw.len() < 4 || !raw.starts_with(&[0xFF, 0xD8]) {
+        anyhow::bail!("--outguess 仅支持 JPEG 输入");
+    }
+    let payload = outguess::extract(&raw, cli.outguess_password.as_deref(), cli.outguess_ecc)?;
+    println!(
+        "{}",
+        format!(
+            "[+] OutGuess 载荷：大小={} 字节 ECC={}",
+            payload.data.len(),
+            if payload.ecc { "是" } else { "否" }
+        )
+        .bright_green()
+    );
+    let preview = payload
+        .data
+        .iter()
+        .take(200)
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect::<String>();
+    println!("{}", format!("    明文预览: {preview}").bright_black());
+
+    if let Some(out_path) = &cli.outguess_out {
+        std::fs::write(out_path, &payload.data)?;
+        println!(
+            "{}",
+            format!(
+                "[i] 已将 {} 字节载荷写入 {}",
+                payload.data.len(),
+                out_path.display()
+            )
+            .bright_black()
         );
     } else {
         std::io::stdout().write_all(&payload.data)?;
