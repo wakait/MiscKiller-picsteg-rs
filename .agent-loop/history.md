@@ -575,3 +575,21 @@
   - 核验：发布 10 资产（4 二进制 + 4 sha256 + portable.zip + 其 sha256），非 draft/prerelease；portable.zip 本地 SHA256 `adc765589b4362a84b546cede4d94aaaad40be3584f35ace7de1d7384605fd8e` 与 sidecar 逐字一致；解压后 `--version`=0.3.4，GIF/WebP/WAV 三条 stegpy 通路在发布 exe 上复验正确，`功能菜单.bat` 含 [19] 与 `--stegpy`
 - **OpenPuff 后续条件**: 需真实样本+三口令+位选择/载体顺序，或决定投入 IDA/x32dbg 逆向；当前 README 维持"暂不支持"及原因说明
 - **下一步行动**: 可继续 OpenPuff 逆向专项（需用户确认）、扩展其他隐写工具格式，或补充更多 stegpy 边界场景
+
+### Iteration #33 - 新增 OutGuess 0.2 JPEG 提取（2026-12-01，已完成）
+- **目标**: 用户选择"新增隐写格式"；选定经典 JPEG DCT 工具 OutGuess 0.2（官方源码可获取、算法可验证）
+- **格式来源**: 官方 `outguess-0.2.tar.gz`（MD5/SHA1 与 provos.org 公布值一致）；在 Kali 中构建 patched jpeg-6b + outguess，官方 `-r` 读回全部样本
+- **实现**（`e87f72e`，`src/outguess.rs` 新建）:
+  - 载体位集合：按 libjpeg MCU 顺序（MCU 行→列→扫描分量→块行/块列）遍历每块自然序系数 `k=0..63`，跳过 `0` 与 `+1`，取奇偶位；用真实块数跳过右/下边缘 dummy block，复用 steghidecrack 的 zigzag 表做自然序映射
+  - 迭代器：`ARC4(MD5("Seeding" || key))` 定初始位置与步长；读出 4 字节头部后用 seed 加盐，按 `SKIPADJ * 剩余位/(8*剩余字节)` 复刻自适应步长
+  - 头部/载荷：`ARC4(MD5("Encryption" || key))` 分别异或；头部 `seed u16 LE + 编码后长度 u16 LE`；默认 key 为 `Default key`
+  - ECC：复刻 (23,12,7) Golay 编解码表、12→23 位展开与自描述填充校验，支持 `outguess -e` 样本
+  - JPEG 标记解析：仅接受 baseline/extended sequential 单扫描；渐进式/算术编码/多扫描明确拒绝
+  - 尾部边界：OutGuess 0.2 最后一个字节可能越过可用位末尾并读取未初始化堆内存；本工具以 0 补齐，README 已注明该未定义行为
+- **样本**（`samples/outguess/` 5 个，官方 outguess 生成并 `-r` 读回）: key `ctfkey`、默认 key、`-e` ECC、64 字节二进制、奇数尺寸 401×301（key `edgekey2`）
+- **验证**:
+  - 官方位序列逐位一致：普通样本 46,769 位；边缘样本 55,133 位，SHA-256 `fdad136a840b07a337efcc6fa2f19d898d9b4d19939cfca02a2f8d13fc862b84`
+  - 221 单测（+14 OutGuess，含 5 个真实样本、Golay 3-bit 纠错、渐进式拒绝、边缘位序哈希）+ 15 + 8 集成全过；fmt/clippy `-D warnings` 零告警；dev-release 端到端 5 样本全部正确
+- **文档/分发**（`5000cc1`）: README 新增 OutGuess 章节、功能表、参数表、JPEG 能力与原理简述；功能菜单新增 [20] OutGuess 提取（key/ECC 交互），使用说明同步编号
+- **云端**: main CI run `46659653676` 六 job success
+- **下一步行动**: 可补 OutGuess PNM 载体与第二数据集（-D）、或发布 v0.3.5 纳入本次功能
