@@ -262,7 +262,7 @@ struct Cli {
     #[arg(long = "stegpy-out")]
     stegpy_out: Option<PathBuf>,
 
-    /// OutGuess 0.2 JPEG 隐写提取（可用 key；-e 样本加 --outguess-ecc）
+    /// OutGuess 0.2 JPEG/PNM 隐写提取（可用 key；-e 样本加 --outguess-ecc）
     #[arg(long = "outguess", action = ArgAction::SetTrue)]
     outguess: bool,
 
@@ -1321,12 +1321,9 @@ fn run_stegpy(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// OutGuess 0.2 JPEG 隐写提取（可选 key 与 Golay ECC 模式）。
+/// OutGuess 0.2 JPEG/PNM 隐写提取（可选 key 与 Golay ECC 模式）。
 fn run_outguess(cli: &Cli) -> anyhow::Result<()> {
     let raw = std::fs::read(&cli.input)?;
-    if raw.len() < 4 || !raw.starts_with(&[0xFF, 0xD8]) {
-        anyhow::bail!("--outguess 仅支持 JPEG 输入");
-    }
     let payload = outguess::extract(&raw, cli.outguess_password.as_deref(), cli.outguess_ecc)?;
     println!(
         "{}",

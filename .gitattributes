@@ -21,6 +21,9 @@
 *.gif binary
 *.webp binary
 *.wav binary
+*.ppm binary
+*.pgm binary
+*.pnm binary
 *.7z binary
 *.zip binary
 *.sha256 text

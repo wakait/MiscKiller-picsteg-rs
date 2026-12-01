@@ -1,12 +1,15 @@
-//! OutGuess 0.2（Niels Provos）JPEG 隐写提取。
+//! OutGuess 0.2（Niels Provos）JPEG/PNM 隐写提取。
 //!
 //! 实现依据官方 `outguess-0.2` 源码逐字节复刻，不依赖闭源或第三方提取器：
 //!
 //! ## 载体位集合
-//! OutGuess 通过 patched libjpeg 在解码每个 DCT 块时回调 `steg_use_bit`：按 libjpeg
-//! 的 MCU 顺序（MCU 行 → MCU 列 → 扫描内分量 → 分量内块行/块列）遍历每个块的自然序
-//! 系数 `k=0..63`，跳过值为 `0` 与 `+1` 的系数，其余系数取奇偶位（`coef & 1`）作为
-//! 一个可用载体位。渐进式/多扫描 JPEG 不会走该回调，因此明确拒绝。
+//! - JPEG：OutGuess 通过 patched libjpeg 在解码每个 DCT 块时回调 `steg_use_bit`：按
+//!   libjpeg 的 MCU 顺序（MCU 行 → MCU 列 → 扫描内分量 → 分量内块行/块列）遍历每个
+//!   块的自然序系数 `k=0..63`，跳过值为 `0` 与 `+1` 的系数，其余系数取奇偶位
+//!   （`coef & 1`）作为一个可用载体位。渐进式/多扫描 JPEG 不会走该回调，因此明确拒绝。
+//! - PNM：官方 `bitmap_from_pnm` 直接把 `x*y*depth` 个图像字节的最低比特依次作为载体
+//!   位（行优先；PPM 每像素 R,G,B），支持 P2/P3/P5/P6（官方仅按 `.ppm` 扩展名路由，
+//!   PGM 内容需使用 `.ppm` 文件名才能被官方工具处理）。
 //!
 //! ## 迭代器与加密
 //! - 迭代器：`ARC4(MD5("Seeding" || key))`，初始位置 `getword() % 32`，之后以
@@ -16,12 +19,13 @@
 //! - 可选 `-e`：每 12 bit 数据编码为 23 bit 的 (23,12,7) Golay 码，可纠正 3 bit 错误。
 //!
 //! ## 能力边界
-//! - 仅支持 JPEG；官方同样支持 PNM，本工具暂不覆盖。
-//! - 仅支持 baseline/extended sequential 单扫描 JPEG（OutGuess 0.2 的 patched 解码
-//!   回调只在该路径生效）。
+//! - JPEG 仅支持 baseline/extended sequential 单扫描（OutGuess 0.2 的 patched 解码
+//!   回调只在该路径生效）；PNM 支持 P2/P3/P5/P6。
 //! - 载荷没有魔数或校验和，错误口令通常因长度越界报错，但也可能解出随机字节；本工具
 //!   与官方一致，不对"看起来像明文"做额外判定。
 //! - 使用 `-e` 生成的样本必须显式指定 ECC 模式，否则头部长度/解码方式不同。
+//! - OutGuess 0.2 的最后一个字节可能越过可用位末尾并读取未初始化堆内存；本工具以 0
+//!   补齐，末字节可能与官方 GUI 不一致。
 
 use anyhow::{Result, anyhow, bail, ensure};
 use libjpeg_turbo_rs::{JpegCoefficients, read_coefficients};
@@ -47,28 +51,31 @@ pub struct OutguessPayload {
     pub ecc: bool,
 }
 
-/// 从 JPEG 原始字节提取 OutGuess 0.2 载荷。
+/// 从 JPEG 或 PNM 原始字节提取 OutGuess 0.2 载荷。
 ///
 /// `password` 为 `-k` 指定的 key，缺省使用官方默认值 `Default key`；
 /// `ecc` 对应官方 `-e`（Golay 纠错），必须与嵌入时一致。
 pub fn extract(raw: &[u8], password: Option<&str>, ecc: bool) -> Result<OutguessPayload> {
-    ensure!(
-        raw.len() >= 4 && raw.starts_with(&[0xFF, 0xD8]),
-        "OutGuess 仅支持 JPEG 图像"
-    );
-    let scan_order = analyze_jpeg(raw)?;
-    let coefficients =
-        read_coefficients(raw).map_err(|e| anyhow!("解析 JPEG DCT 系数失败：{e}"))?;
-    let bits = collect_usable_bits(&coefficients, &scan_order)?;
-    ensure!(
-        !bits.is_empty(),
-        "JPEG 中没有 OutGuess 可用的 DCT 系数（可能为全零/常量图像）"
-    );
+    let bits = if raw.len() >= 2 && raw.starts_with(&[0xFF, 0xD8]) {
+        let scan_order = analyze_jpeg(raw)?;
+        let coefficients =
+            read_coefficients(raw).map_err(|e| anyhow!("解析 JPEG DCT 系数失败：{e}"))?;
+        collect_usable_bits(&coefficients, &scan_order)?
+    } else if is_pnm(raw) {
+        parse_pnm_bits(raw)?
+    } else {
+        bail!("OutGuess 仅支持 JPEG 或 PNM（P2/P3/P5/P6）输入");
+    };
+    ensure!(!bits.is_empty(), "载体中没有 OutGuess 可用的承载位");
+    extract_from_bits(&bits, password, ecc)
+}
 
+/// 从已提取的载体位序列还原头部与载荷（JPEG/PNM 共用）。
+fn extract_from_bits(bits: &[u8], password: Option<&str>, ecc: bool) -> Result<OutguessPayload> {
     let key = password.unwrap_or(DEFAULT_KEY).as_bytes();
     let mut iterator = BitIterator::new(key);
     let header_len = if ecc { golay_encoded_len(4) } else { 4 };
-    let mut header = read_bytes(&bits, &mut iterator, header_len)?;
+    let mut header = read_bytes(bits, &mut iterator, header_len)?;
     let mut header_stream = Arc4::new(b"Encryption", key);
     for byte in &mut header {
         *byte ^= header_stream.next_byte();
@@ -96,7 +103,7 @@ pub fn extract(raw: &[u8], password: Option<&str>, ecc: bool) -> Result<Outguess
     let mut remaining = payload_len;
     while remaining > 0 {
         iterator.adapt(bits.len(), remaining)?;
-        payload.push(iterator.read_byte(&bits)?);
+        payload.push(iterator.read_byte(bits)?);
         remaining -= 1;
     }
 
@@ -112,6 +119,103 @@ pub fn extract(raw: &[u8], password: Option<&str>, ecc: bool) -> Result<Outguess
     };
 
     Ok(OutguessPayload { data, ecc })
+}
+
+/// 判断是否为 PNM 魔数（P2/P3/P5/P6）。
+fn is_pnm(raw: &[u8]) -> bool {
+    raw.len() >= 2 && raw[0] == b'P' && matches!(raw[1], b'2' | b'3' | b'5' | b'6')
+}
+
+/// 复刻官方 `read_pnm`：解析 P2/P3/P5/P6，返回每个图像字节的 LSB 位序列。
+///
+/// 官方 `bitmap_from_pnm` 不做阈值筛选，直接把 `x*y*depth` 个图像字节的最低位
+/// 依次作为载体位（行优先，PPM 每像素 R,G,B）。
+fn parse_pnm_bits(raw: &[u8]) -> Result<Vec<u8>> {
+    ensure!(raw.len() >= 3, "PNM 文件过短");
+    ensure!(is_pnm(raw), "OutGuess 仅支持 P2/P3/P5/P6 PNM");
+    let kind = raw[1];
+    ensure!(
+        raw[2] == b'\n',
+        "PNM 魔数行格式错误（应为 P2/P3/P5/P6 后紧跟换行）"
+    );
+    let mut position = 3usize;
+
+    let (width, next) = read_pnm_int(raw, position, "宽度")?;
+    let (height, next) = read_pnm_int(raw, next, "高度")?;
+    let (maxval, next) = read_pnm_int(raw, next, "最大值")?;
+    position = next;
+    ensure!(width > 1 && height > 1, "PNM 宽高必须大于 1");
+    ensure!((1..=255).contains(&maxval), "PNM 最大值必须在 1..=255");
+
+    let depth = if matches!(kind, b'2' | b'5') { 1 } else { 3 };
+    let samples = width
+        .checked_mul(height)
+        .and_then(|value| value.checked_mul(depth))
+        .ok_or_else(|| anyhow!("PNM 尺寸溢出"))?;
+    ensure!(
+        samples > 0 && samples <= raw.len(),
+        "PNM 像素数量异常（{samples}）"
+    );
+
+    // 官方在最大值之后固定 getc 消费一个字节（标准 PNM 为单个空白）。
+    ensure!(position < raw.len(), "PNM 头部截断");
+    position += 1;
+
+    let mut pixels = Vec::with_capacity(samples);
+    match kind {
+        b'5' | b'6' => {
+            ensure!(
+                raw.len() - position >= samples,
+                "PNM 像素数据截断（需要 {samples} 字节）"
+            );
+            pixels.extend_from_slice(&raw[position..position + samples]);
+        }
+        _ => {
+            // ASCII PNM：逐样本读取，允许样本之间出现空白与 # 注释。
+            let mut cursor = position;
+            for _ in 0..samples {
+                let (value, next) = read_pnm_int(raw, cursor, "像素值")?;
+                ensure!(value <= maxval, "PNM 像素值 {value} 超出最大值 {maxval}");
+                pixels.push(value as u8);
+                cursor = next;
+            }
+        }
+    }
+
+    Ok(pixels.iter().map(|byte| byte & 1).collect())
+}
+
+/// 跳过 PNM 空白与 `#` 注释。
+fn skip_pnm_white(raw: &[u8], mut position: usize) -> usize {
+    loop {
+        while position < raw.len() && raw[position].is_ascii_whitespace() {
+            position += 1;
+        }
+        if position < raw.len() && raw[position] == b'#' {
+            while position < raw.len() && raw[position] != b'\n' {
+                position += 1;
+            }
+            continue;
+        }
+        return position;
+    }
+}
+
+/// 读取一个十进制整数，返回数值与结束位置。
+fn read_pnm_int(raw: &[u8], position: usize, what: &str) -> Result<(usize, usize)> {
+    let start = skip_pnm_white(raw, position);
+    ensure!(start < raw.len(), "PNM {what}缺失");
+    let mut end = start;
+    while end < raw.len() && raw[end].is_ascii_digit() {
+        end += 1;
+    }
+    ensure!(end > start, "PNM {what}不是十进制整数");
+    let text =
+        std::str::from_utf8(&raw[start..end]).map_err(|_| anyhow!("PNM {what}不是合法 ASCII"))?;
+    let value = text
+        .parse::<usize>()
+        .map_err(|_| anyhow!("PNM {what}数值溢出"))?;
+    Ok((value, end))
 }
 
 /// 解析 JPEG 标记，校验 OutGuess 支持的编码类型并返回 SOS 扫描分量顺序。
@@ -710,6 +814,72 @@ mod tests {
         data.extend_from_slice(&[0xFF, 0xD9]);
         let err = extract(&data, None, false).unwrap_err().to_string();
         assert!(err.contains("渐进式"), "实际：{err}");
+    }
+
+    #[test]
+    fn extracts_pnm_sample() {
+        let raw = read_sample("outguess_pnm.ppm");
+        let payload = extract(&raw, Some("ctfkey"), false).expect("PNM 彩色样本应可提取");
+        assert_eq!(payload.data, b"OUTGUESS_PNM_PAYLOAD_2026\n");
+    }
+
+    #[test]
+    fn extracts_pnm_gray_sample() {
+        let raw = read_sample("outguess_pnm_gray.ppm");
+        let payload = extract(&raw, Some("ctfkey"), false).expect("PNM 灰度样本应可提取");
+        assert_eq!(payload.data, b"OUTGUESS_PNM_GRAY_2026\n");
+    }
+
+    #[test]
+    fn extracts_pnm_ecc_sample() {
+        let raw = read_sample("outguess_pnm_ecc.ppm");
+        let payload = extract(&raw, Some("ctfkey"), true).expect("PNM ECC 样本应可提取");
+        assert!(payload.ecc);
+        assert_eq!(payload.data, b"OUTGUESS_PNM_ECC_2026\n");
+    }
+
+    #[test]
+    fn pnm_bitmaps_match_official_sha256() {
+        use sha2::{Digest, Sha256};
+        let cases = [
+            (
+                "outguess_pnm.ppm",
+                "67bf6accfb52145425e3768252d58737736d606cfaca0458e311c146db9a55a9",
+            ),
+            (
+                "outguess_pnm_gray.ppm",
+                "323465dc0f906d4b31232c197764961087618c434f381e369e2606c9fda8ccde",
+            ),
+            (
+                "outguess_pnm_ecc.ppm",
+                "6c2029f600c9924fc274ee9a4a00bd6308e24937223c5b61defbe52ac3448bd6",
+            ),
+        ];
+        for (name, expected) in cases {
+            let bits = parse_pnm_bits(&read_sample(name)).expect("解析 PNM");
+            let hex = Sha256::digest(&bits)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(hex, expected, "{name} 的 PNM 位序列与官方不一致");
+        }
+    }
+
+    #[test]
+    fn pnm_ascii_p3_parses_comments_and_samples() {
+        let raw = b"P3\n# comment\n2 2\n255\n0 1 2 3 4 5 6 7 8 9 10 11\n";
+        let bits = parse_pnm_bits(raw).expect("解析 P3");
+        let expected: Vec<u8> = (0u8..12).map(|value| value & 1).collect();
+        assert_eq!(bits, expected);
+    }
+
+    #[test]
+    fn pnm_binary_p6_parses_pixels() {
+        let mut raw = b"P6\n2 2\n255\n".to_vec();
+        raw.extend(0u8..12);
+        let bits = parse_pnm_bits(&raw).expect("解析 P6");
+        let expected: Vec<u8> = (0u8..12).map(|value| value & 1).collect();
+        assert_eq!(bits, expected);
     }
 
     #[test]
