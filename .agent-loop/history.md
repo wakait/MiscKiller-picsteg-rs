@@ -643,3 +643,24 @@
   - portable 内 `功能菜单.bat` 含 `[20] ... 1st/2nd dataset` 与 `--outguess`；`使用说明.txt` 含第二数据集用法
 - **网络排障**: 本机 DNS 将 github.com 解析到不可达地址（先后 20.247.166.64、57.155.223.240），HTTPS git 连接重置；改 hosts 需管理员权限失败后，临时启动本地 CONNECT 代理把 github.com 定向到 140.82.112.3，完成 main/tag 推送后立即关闭并删除代理脚本
 - **下一步行动**: OpenPuff 逆向仍缺可验证样本/规范；可评估其他可验证格式或继续完善现有能力
+
+### Iteration #37 - 一键批量分析 bat（2026-12-02，已完成）
+- **目标**: 双击零交互批量处理 bat 所在「当前文件夹」全部图片，带实时进度、完整报告与异常守卫
+- **实现**（`1a47df8`）: 新增 `dist/windows/一键批量分析.bat`（与既有 `一键分析.bat` 扫描 images 子目录的方式并存，未改动旧脚本）
+  - 扫描当前目录（非递归）`*.jpg *.jpeg *.png *.bmp *.webp *.gif *.ppm *.pgm *.pnm`，目录项用 `if exist %%~ff` 过滤
+  - 逐张 `--analyze`，实时打印 `[i/N] 文件名 (pending)`、done/ok/fail/pending 计数；每图完整输出落 `results\图片名_analyze.txt`
+  - 失败用 `errorlevel` 判定，取该图日志最后非空行（`findstr /r /c:"."`）作为错误原因；报告 `results\batch_report.txt` 含成功清单、失败清单（退出码+原因+日志路径）、总数、耗时
+  - 耗时：`:ticks` 子程序把 `%TIME%` 折成百分秒做差，跨午夜加 8640000；时间戳改用 `powershell Get-Date -Format 'yyyy-MM-dd HH:mm:ss'`，规避中文系统 `%DATE%` 的 GBK 乱码
+  - 守卫：主程序缺失 exit 1、当前目录无图 exit 0，均英文提示并 `pause < nul`；存在失败时整脚本 exit 1
+- **踩坑**:
+  - bat 内提示沿用全英文 ASCII + 无 BOM CRLF 约定（`.gitattributes` 固定 `*.bat eol=crlf`）
+  - if 代码块内 `echo   (none)` 的未转义 `)` 被当作块结束，输出丢失右括号；改用 `[none]` 方括号
+  - exe `--analyze` 对损坏/无法解码图片是优雅降级（exit 0），只有读文件失败（不存在/拒绝访问/路径是目录）才 exit 1；FAIL 分支用 ACL Deny Read 的真实文件验证
+- **端到端验证**（release 0.3.5 exe，临时目录模拟解压即用）:
+  - 成功路径：3 图全部 OK，报告与逐图日志正确、计数/耗时正确
+  - 失败路径：4 图中 1 张拒绝读取 → 正确标 FAIL、记录 exit code 1 与原因、整脚本 exit 1
+  - 无图：明确提示支持格式与放置方法，exit 0；无 exe：明确提示保持 bat 与 exe 同目录，exit 1
+  - 格式：`.webp`/`.gif` 被识别，子目录 `sub\c.png` 不被扫描（确认非递归）
+- **分发**: `release.yml` portable 组装步骤加入新 bat；`使用说明.txt` 目录结构与新增「一键批量分析做了什么」小节同步
+- **precheck**: fmt 干净；clippy `-D warnings` 零告警；231 单测 + 15 + 8 集成全过（本次无 Rust 代码变更，仅 bat/yml/txt）
+- **下一步行动**: 随下次发布进入 portable 包；可按需评估是否让旧 `一键分析.bat` 复用同一报告逻辑
