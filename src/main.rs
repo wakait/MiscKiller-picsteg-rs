@@ -278,6 +278,22 @@ struct Cli {
     #[arg(long = "outguess-out")]
     outguess_out: Option<PathBuf>,
 
+    /// 第二数据集 key（官方 -K）；提供时提取第二数据集，与 --outguess-password 同用则两者都提取
+    #[arg(long = "outguess-second-key")]
+    outguess_second_key: Option<String>,
+
+    /// 第二数据集使用 -E Golay 纠错（官方 -E；第二数据集通常必须使用）
+    #[arg(long = "outguess-second-ecc", action = ArgAction::SetTrue)]
+    outguess_second_ecc: bool,
+
+    /// 第二数据集 key 派生次数（官方 -x：依次尝试 key、key1..keyN，上限 4096）
+    #[arg(long = "outguess-derive", default_value_t = 0)]
+    outguess_derive: usize,
+
+    /// 将第二数据集载荷写入该路径（配合 --outguess-second-key）
+    #[arg(long = "outguess-second-out")]
+    outguess_second_out: Option<PathBuf>,
+
     /// JPEG DCT 域隐写盲检测（F5/steghide 启发式评分，仅 JPEG）
     #[arg(long = "jpeg-stego", action = ArgAction::SetTrue)]
     jpeg_stego: bool,
@@ -1321,14 +1337,83 @@ fn run_stegpy(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// OutGuess 0.2 JPEG/PNM 隐写提取（可选 key 与 Golay ECC 模式）。
+/// OutGuess 0.2 JPEG/PNM 隐写提取（主数据集、第二数据集与 `-x` 派生 key）。
 fn run_outguess(cli: &Cli) -> anyhow::Result<()> {
     let raw = std::fs::read(&cli.input)?;
-    let payload = outguess::extract(&raw, cli.outguess_password.as_deref(), cli.outguess_ecc)?;
+
+    if cli.outguess_derive > 0 && cli.outguess_second_key.is_none() {
+        anyhow::bail!("--outguess-derive 需要配合 --outguess-second-key 使用");
+    }
+    if cli.outguess_second_ecc && cli.outguess_second_key.is_none() {
+        anyhow::bail!("--outguess-second-ecc 需要配合 --outguess-second-key 使用");
+    }
+    if cli.outguess_second_out.is_some() && cli.outguess_second_key.is_none() {
+        anyhow::bail!("--outguess-second-out 需要配合 --outguess-second-key 使用");
+    }
+
+    let Some(second_key) = cli.outguess_second_key.as_deref() else {
+        let payload = outguess::extract(&raw, cli.outguess_password.as_deref(), cli.outguess_ecc)?;
+        report_outguess("载荷", &payload, cli.outguess_out.as_deref(), true)?;
+        return Ok(());
+    };
+
+    // 第二数据集模式：只有同时给出主 key 时才尝试主数据集。
+    let mut first_payload = None;
+    if let Some(main_key) = cli.outguess_password.as_deref() {
+        match outguess::extract(&raw, Some(main_key), cli.outguess_ecc) {
+            Ok(payload) => first_payload = Some(payload),
+            Err(error) => println!(
+                "{}",
+                format!("[!] 主数据集提取失败：{error}").bright_yellow()
+            ),
+        }
+    }
+
+    let (hit_key, second_payload) = outguess::extract_with_derived_keys(
+        &raw,
+        second_key,
+        cli.outguess_derive,
+        cli.outguess_second_ecc,
+    )?;
+    if hit_key != second_key {
+        println!(
+            "{}",
+            format!("[i] 第二数据集命中派生 key：{hit_key:?}").bright_black()
+        );
+    }
+
+    if let Some(payload) = &first_payload {
+        report_outguess("主数据集", payload, cli.outguess_out.as_deref(), false)?;
+    }
+    // 只提取第二数据集时，允许用 --outguess-out 作为输出路径的简写。
+    let second_out = cli
+        .outguess_second_out
+        .as_deref()
+        .or(if first_payload.is_none() {
+            cli.outguess_out.as_deref()
+        } else {
+            None
+        });
+    report_outguess(
+        "第二数据集",
+        &second_payload,
+        second_out,
+        first_payload.is_none(),
+    )?;
+    Ok(())
+}
+
+/// 打印 OutGuess 载荷摘要，并按需写出或输出原始字节。
+fn report_outguess(
+    label: &str,
+    payload: &outguess::OutguessPayload,
+    out_path: Option<&Path>,
+    allow_stdout: bool,
+) -> anyhow::Result<()> {
     println!(
         "{}",
         format!(
-            "[+] OutGuess 载荷：大小={} 字节 ECC={}",
+            "[+] OutGuess {label}：大小={} 字节 ECC={}",
             payload.data.len(),
             if payload.ecc { "是" } else { "否" }
         )
@@ -1348,7 +1433,7 @@ fn run_outguess(cli: &Cli) -> anyhow::Result<()> {
         .collect::<String>();
     println!("{}", format!("    明文预览: {preview}").bright_black());
 
-    if let Some(out_path) = &cli.outguess_out {
+    if let Some(out_path) = out_path {
         std::fs::write(out_path, &payload.data)?;
         println!(
             "{}",
@@ -1359,8 +1444,14 @@ fn run_outguess(cli: &Cli) -> anyhow::Result<()> {
             )
             .bright_black()
         );
-    } else {
+    } else if allow_stdout {
         std::io::stdout().write_all(&payload.data)?;
+    } else {
+        println!(
+            "{}",
+            "[i] 未指定输出路径，仅显示预览；可用 --outguess-out / --outguess-second-out 写出载荷"
+                .bright_yellow()
+        );
     }
     Ok(())
 }

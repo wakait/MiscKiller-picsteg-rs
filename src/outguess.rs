@@ -70,6 +70,40 @@ pub fn extract(raw: &[u8], password: Option<&str>, ecc: bool) -> Result<Outguess
     extract_from_bits(&bits, password, ecc)
 }
 
+/// 复刻官方 `-x` 的第二数据集 key 派生顺序：`key`、`key1`、`key2`、…、`keyN`。
+///
+/// 官方在 `-K key2 -x N` 时依次尝试 `key2`、`key2+"1"` … `key2+"N"`，取第一个能
+/// 成功嵌入的 key；提取时按同一顺序尝试即可命中。
+pub fn derived_keys(key: &str, derive: usize) -> Vec<String> {
+    let mut keys = Vec::with_capacity(derive.saturating_add(1));
+    keys.push(key.to_string());
+    for index in 1..=derive {
+        keys.push(format!("{key}{index}"));
+    }
+    keys
+}
+
+/// 用第二数据集 key 及其 `-x` 派生候选逐个尝试，返回命中的 key 与载荷。
+///
+/// 注意：OutGuess 载荷没有魔数/校验和，未使用 ECC 的错误 key 也可能偶然通过头部
+/// 长度检查；候选顺序与官方一致，命中即返回。
+pub fn extract_with_derived_keys(
+    raw: &[u8],
+    key: &str,
+    derive: usize,
+    ecc: bool,
+) -> Result<(String, OutguessPayload)> {
+    ensure!(derive <= 4096, "OutGuess key 派生次数过大（上限 4096）");
+    let mut last_error = None;
+    for candidate in derived_keys(key, derive) {
+        match extract(raw, Some(&candidate), ecc) {
+            Ok(payload) => return Ok((candidate, payload)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("OutGuess 第二数据集提取失败")))
+}
+
 /// 从已提取的载体位序列还原头部与载荷（JPEG/PNM 共用）。
 fn extract_from_bits(bits: &[u8], password: Option<&str>, ecc: bool) -> Result<OutguessPayload> {
     let key = password.unwrap_or(DEFAULT_KEY).as_bytes();
@@ -880,6 +914,42 @@ mod tests {
         let bits = parse_pnm_bits(&raw).expect("解析 P6");
         let expected: Vec<u8> = (0u8..12).map(|value| value & 1).collect();
         assert_eq!(bits, expected);
+    }
+
+    #[test]
+    fn extracts_second_dataset_from_two_dataset_sample() {
+        let raw = read_sample("outguess_two.jpg");
+        let first = extract(&raw, Some("ctfkey"), false).expect("主数据集应可提取");
+        let second = extract(&raw, Some("secondkey"), true).expect("第二数据集应可提取");
+        assert_eq!(first.data, b"OUTGUESS_SECRET_PAYLOAD_2026\n");
+        assert_eq!(second.data, b"OUTGUESS_SECOND_DATASET_2026\n");
+    }
+
+    #[test]
+    fn extracts_second_dataset_from_pnm_two_dataset_sample() {
+        let raw = read_sample("outguess_pnm_two.ppm");
+        let first = extract(&raw, Some("ctfkey"), false).expect("PNM 主数据集应可提取");
+        let second = extract(&raw, Some("secondkey"), true).expect("PNM 第二数据集应可提取");
+        assert_eq!(first.data, b"OUTGUESS_PNM_PAYLOAD_2026\n");
+        assert_eq!(second.data, b"OUTGUESS_SECOND_DATASET_2026\n");
+    }
+
+    #[test]
+    fn derived_key_search_finds_suffixed_second_key() {
+        let raw = read_sample("outguess_two_derived.jpg");
+        let (key, payload) =
+            extract_with_derived_keys(&raw, "secondkey", 1, true).expect("派生 key 应命中");
+        assert_eq!(key, "secondkey1");
+        assert_eq!(payload.data, b"OUTGUESS_SECOND_DATASET_2026\n");
+    }
+
+    #[test]
+    fn derived_keys_match_official_order() {
+        assert_eq!(derived_keys("secondkey", 0), vec!["secondkey"]);
+        assert_eq!(
+            derived_keys("secondkey", 2),
+            vec!["secondkey", "secondkey1", "secondkey2"]
+        );
     }
 
     #[test]
