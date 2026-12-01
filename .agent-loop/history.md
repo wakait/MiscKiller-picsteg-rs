@@ -593,3 +593,21 @@
 - **文档/分发**（`5000cc1`）: README 新增 OutGuess 章节、功能表、参数表、JPEG 能力与原理简述；功能菜单新增 [20] OutGuess 提取（key/ECC 交互），使用说明同步编号
 - **云端**: main CI run `46659653676` 六 job success
 - **下一步行动**: 可补 OutGuess PNM 载体与第二数据集（-D）、或发布 v0.3.5 纳入本次功能
+
+### Iteration #34 - OutGuess PNM 支持（2026-12-01，已完成）
+- **目标**: 补全 OutGuess 0.2 的 PNM 载体提取
+- **官方格式**: `bitmap_from_pnm` 直接把 `x*y*depth` 个图像字节的最低比特按行优先作为载体位（PPM 每像素 R,G,B）；支持 P2/P3/P5/P6，官方仅按 `.ppm` 扩展名路由处理器（PGM 内容需用 `.ppm` 文件名）
+- **实现**（`87af037`）:
+  - `src/outguess.rs` 抽出 `extract_from_bits` 共用头部/迭代器/ARC4/Golay 链路；新增 `parse_pnm_bits`（P2/P3/P5/P6、注释/空白、ASCII 数值校验、二进制截断检查）与输入自动分派（JPEG `FFD8` / PNM `P2/P3/P5/P6`）
+  - CLI `--outguess` 取消仅 JPEG 限制，帮助文案改为 JPEG/PNM；功能菜单图片列表加入 `*.ppm *.pgm *.pnm`
+  - `.gitattributes` 补充 ppm/pgm/pnm 为 binary
+- **官方样本生成踩坑**:
+  - 官方 PNM 嵌入在默认 foil 模式下会调用空 `preserve` 函数指针崩溃，必须加 `-F-`
+  - 官方 `bitmap_to_pnm` 的 `img[i] = (img[i++] & ...)` 在现代 GCC 下是未定义行为，会把高 7 位清零并错位；样本生成用的官方构建仅做「先读 img[i] 再 i++」的最小修复（语义不变），修复后官方 `-r` 三个样本全部读回成功
+- **样本**（`samples/outguess/` 3 个，官方构建生成并读回）: P6 彩色 key `ctfkey`、P5 灰度 key `ctfkey`、P6 + `-e` ECC
+- **验证**:
+  - 官方位序列 SHA-256 逐位一致：P6 `67bf6acc…a55a9`（90000 位）、P5 `323465dc…8ccde`（30000 位）、ECC `6c2029f6…48bd6`（90000 位）
+  - 227 单测（+6 PNM：3 个真实样本、位序列哈希、P3 ASCII 注释解析、P6 二进制解析）+ 15 + 8 集成全过；fmt/clippy `-D warnings` 零告警；dev-release 三个 PNM 样本提取全部正确
+- **文档/分发**（`49f62c5`）: README 标题/功能表/参数表/格式支持/原理简述补充 PNM，边界注明 `.ppm` 扩展名路由、官方 `-F-` 与尾字节未定义行为；功能菜单 [20] 与使用说明同步
+- **云端**: main CI run `46665886289` 六 job success
+- **下一步行动**: 可补 OutGuess 第二数据集（-D）、或发布 v0.3.5 纳入 OutGuess JPEG/PNM
