@@ -611,3 +611,21 @@
 - **文档/分发**（`49f62c5`）: README 标题/功能表/参数表/格式支持/原理简述补充 PNM，边界注明 `.ppm` 扩展名路由、官方 `-F-` 与尾字节未定义行为；功能菜单 [20] 与使用说明同步
 - **云端**: main CI run `46665886289` 六 job success
 - **下一步行动**: 可补 OutGuess 第二数据集（-D）、或发布 v0.3.5 纳入 OutGuess JPEG/PNM
+
+### Iteration #35 - OutGuess 第二数据集与 -x 派生 key（2026-12-01，已完成）
+- **目标**: 补全官方 `-K/-D` 第二数据集支持
+- **官方语义**: 第二数据集嵌入同一载体，依赖 `-E` Golay 纠错容忍与第一份数据的锁定位冲突；官方检索本身与数据集序号无关，用第二 key（及 `-e`/`-E` 对应的 ECC）即可读出；`-x N` 的派生顺序为 `key`、`key1` … `keyN`
+- **实现**（`c6cffe2`）:
+  - `src/outguess.rs` 新增 `derived_keys`（复刻 `-x` 顺序）与 `extract_with_derived_keys`（逐候选尝试，命中返回 key+载荷）
+  - CLI 新增 `--outguess-second-key`、`--outguess-second-ecc`、`--outguess-derive`、`--outguess-second-out`；只给第二 key 时只提取第二数据集，同时给 `--outguess-password` 时两份都提取；双数据集模式未指定输出路径时只显示预览，避免二进制拼接；第二-only 模式允许用 `--outguess-out` 作为输出简写
+  - 参数校验：`--outguess-derive`/`--outguess-second-ecc`/`--outguess-second-out` 必须配合 `--outguess-second-key`；派生次数上限 4096
+- **样本**（官方构建生成并 `-r` 读回）:
+  - `outguess_two.jpg`：JPEG 双数据集（主 key `ctfkey`，第二 key `secondkey` + `-E`）
+  - `outguess_two_derived.jpg`：第二 key 为 `secondkey1`，用于验证 `--outguess-derive 1` 命中派生 key
+  - `outguess_pnm_two.ppm`：PNM 双数据集（P6，第二数据集 + `-E`）
+- **验证**:
+  - 官方读回：`TWO_FIRST_OK`、`TWO_SECOND_OK`、`TWO_DERIVED_OK`、`PNM_TWO_OK`
+  - 231 单测（+4：JPEG/PNM 第二数据集、派生 key 命中、派生顺序）+ 15 + 8 集成全过；fmt/clippy `-D warnings` 零告警；dev-release 双数据集/派生/PNM 端到端全部正确
+- **文档/分发**（`e6a97e3`）: README 新增第二数据集说明、命令示例、参数表与边界；功能菜单 [20] 标注 1st/2nd dataset，使用说明补充第二 key 与派生用法
+- **云端**: main CI run `46671209990` 六 job success
+- **下一步行动**: 可发布 v0.3.5 纳入 OutGuess JPEG/PNM/第二数据集完整能力
