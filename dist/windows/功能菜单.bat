@@ -40,6 +40,7 @@ echo  [16] steghide password dictionary crack
 echo  [17] steghide full extraction (known password)
 echo  [18] JPEG DCT-domain blind detection (F5/steghide heuristic)
 echo  [19] stegpy payload extract (PNG/BMP/JPEG/GIF/WebP/WAV, optional password)
+echo  [20] OutGuess payload extract (JPEG, key, optional -e ECC)
 echo   [0] Exit
 echo ============================================================
 set /p choice=Enter option number and press Enter:
@@ -89,6 +90,7 @@ if "%choice%"=="16" goto steghide_crack
 if "%choice%"=="17" goto steghide_extract
 if "%choice%"=="18" "%EXE%" --jpeg-stego --stego-out "%OUT_DIR%\%BASE%_dct_report.txt" "%IMGPATH%"
 if "%choice%"=="19" goto stegpy_extract
+if "%choice%"=="20" goto outguess_extract
 
 echo.
 echo [DONE] Output printed above; file outputs are saved in %OUT_DIR%.
@@ -166,6 +168,24 @@ if "%pwd%"=="" (
     "%EXE%" --stegpy --stegpy-out "%OUT_DIR%\%BASE%_stegpy.bin" "%IMGPATH%"
 ) else (
     "%EXE%" --stegpy --stegpy-password "%pwd%" --stegpy-out "%OUT_DIR%\%BASE%_stegpy.bin" "%IMGPATH%"
+)
+goto done
+
+:outguess_extract
+set /p key=Enter OutGuess key (press Enter for default "Default key"):
+set /p ecc=Use -e Golay ECC mode? [y/N]:
+if "%key%"=="" (
+    if /i "%ecc%"=="y" (
+        "%EXE%" --outguess --outguess-ecc --outguess-out "%OUT_DIR%\%BASE%_outguess.bin" "%IMGPATH%"
+    ) else (
+        "%EXE%" --outguess --outguess-out "%OUT_DIR%\%BASE%_outguess.bin" "%IMGPATH%"
+    )
+) else (
+    if /i "%ecc%"=="y" (
+        "%EXE%" --outguess --outguess-password "%key%" --outguess-ecc --outguess-out "%OUT_DIR%\%BASE%_outguess.bin" "%IMGPATH%"
+    ) else (
+        "%EXE%" --outguess --outguess-password "%key%" --outguess-out "%OUT_DIR%\%BASE%_outguess.bin" "%IMGPATH%"
+    )
 )
 goto done
 

@@ -28,13 +28,15 @@
   → LSB 卡方 →（PNG）结构审计，并把全部输出写入 results。
 
 【功能菜单怎么用】
-  双击「功能菜单.bat」，按编号选择功能（1-19，0 退出），
+  双击「功能菜单.bat」，按编号选择功能（1-20，0 退出），
   再输入 images 里的图片文件名（含扩展名）。
-  涉及口令/字典的功能（wbStego/F5/steghide/stegpy）会继续提示：
+  涉及口令/字典的功能（wbStego/F5/steghide/stegpy/OutGuess）会继续提示：
     - 已知口令：直接输入口令；
     - 不知道口令：在 wordlist 提示处直接回车，即使用同目录
       wordlist.txt 做字典爆破，也可输入你自己字典的完整路径；
-    - stegpy 若样本未加密，在口令提示处直接回车即可。
+    - stegpy 若样本未加密，在口令提示处直接回车即可；
+    - OutGuess 用默认 key 时直接回车；样本若用 outguess -e 生成，
+      在 ECC 提示处输入 y。
 
 【菜单功能编号对照】
   1  一键综合分析        2  LSB 隐写检测       3  LSB 卡方攻击
@@ -43,14 +45,15 @@
   10 Camouflage 还原     11 wbStego 提取       12 wbStego 字典爆破
   13 JPEG JSteg 提取     14 F5 提取            15 F5 字典爆破
   16 steghide 字典爆破   17 steghide 完整提取  18 JPEG DCT 盲检测
-  19 stegpy 载荷提取
+  19 stegpy 载荷提取     20 OutGuess 载荷提取
 
 【支持的图片与典型能力】
   PNG/BMP：LSB 检测、卡方、位平面、PNG 结构审计、IHDR 宽高爆破、
            文件雕刻、Camouflage 还原、wbStego 提取/爆破/even 逆散布、
            stegpy 提取（像素通路，1/2/4 位自动识别）
   JPEG：   JSteg 提取、F5 提取/爆破、steghide 提取/爆破、DCT 盲检测、
-           stegpy 提取（DCT 交流系数通路）
+           stegpy 提取（DCT 交流系数通路）、OutGuess 0.2 提取
+           （key 可选，-e Golay 纠错样本需选 ECC）
   GIF/WebP/WAV：
            stegpy 提取（GIF 调色板索引通路、WebP 像素通路、
            WAV 音频通路，均自动识别位深）
