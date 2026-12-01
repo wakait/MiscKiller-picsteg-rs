@@ -28,7 +28,7 @@
 | wbStego 载荷提取/爆破 | wbStego4open | 逆向官方 Delphi 源码，确定性提取 BMP/PNG wbStego 帧，支持无加密、4.x 块加密口令解密、2.x/3.x legacy 帧解密与字典爆破、even 均匀散布帧逆散布（含加密 even） |
 | F5 载荷提取/爆破 | F5 | 复刻 Java 参考实现的洗牌置换、矩阵编码与 shrinkage，按口令确定性提取 JPEG 载荷，并支持口令字典爆破 |
 | stegpy 载荷提取 | stegpy | 复刻官方 0.2.0 的 `stegv3` 帧与 1/2/4 位交错 LSB，支持 PNG/BMP/JPEG/GIF/WebP/WAV 与 Fernet 口令解密 |
-| OutGuess 载荷提取 | OutGuess 0.2 | 复刻官方 ARC4 迭代器与 JPEG DCT 系数位集合，支持 key、`-e` Golay 纠错与二进制载荷 |
+| OutGuess 载荷提取 | OutGuess 0.2 | 复刻官方 ARC4 迭代器与载体位集合，支持 JPEG/PNM、key、`-e` Golay 纠错与二进制载荷 |
 | Camouflage 隐藏文件还原 | Camouflage | 解析 PNG IEND 之后的附加数据，内置官方密钥流，还原隐藏文件、文件名、版本与口令 |
 | 一键综合分析 | 综合 | 按实战顺序串联上述检查，单命令输出完整结论 |
 | 压缩数据识别 | zsteg | 自动识别 zlib 压缩流并尝试解压 |
@@ -381,21 +381,22 @@ misc_killer_picsteg_rs --stegpy 隐写.wav
 
 > **能力边界**：支持 PNG/BMP 像素通路、JPEG DCT 通路、GIF 索引通路、WebP 像素通路与 WAV 音频通路。GIF 若使用逐帧局部调色板，官方会转 RGB 后走 PIL 中位切分量化，该路径依赖 Pillow 内部实现、本工具不复制，会明确报错而非给出错误结果；官方保存的 WebP 为无损格式（有损 WebP 会破坏低比特，无法提取属预期）。WAV 严格按官方约定跳过前 10000 字节，短于该长度的文件无承载区。加密载荷必须提供正确口令，错误口令会被 Fernet 的 HMAC 拒绝。调色板/灰度图依赖解码器展开为 RGB，与 PIL 的极端模式可能存在差异。**OpenPuff 暂不支持**：其隐写编码层闭源，公开资料仅含加密/置乱库（libObfuscate）与载体格式列表，缺少可验证的提取规范与样本口令，本工具不提供无法验证的"猜测式"支持。
 
-## OutGuess 载荷提取（JPEG）
+## OutGuess 载荷提取（JPEG/PNM）
 
-OutGuess 0.2（Niels Provos）是经典的 JPEG DCT 隐写工具。本工具对照官方 `outguess-0.2` 源码复刻其提取链路：
+OutGuess 0.2（Niels Provos）是经典的 JPEG DCT / PNM 隐写工具。本工具对照官方 `outguess-0.2` 源码复刻其提取链路：
 
-- **载体位集合**：按 libjpeg 的 MCU 顺序（MCU 行 → MCU 列 → 扫描分量 → 块行/块列）遍历每个 8×8 块的自然序系数 `k=0..63`，跳过值为 `0` 与 `+1` 的系数，其余取奇偶位（`coef & 1`）。
+- **JPEG 载体位集合**：按 libjpeg 的 MCU 顺序（MCU 行 → MCU 列 → 扫描分量 → 块行/块列）遍历每个 8×8 块的自然序系数 `k=0..63`，跳过值为 `0` 与 `+1` 的系数，其余取奇偶位（`coef & 1`）。
+- **PNM 载体位集合**：官方 `bitmap_from_pnm` 直接把 `x*y*depth` 个图像字节的最低比特依次作为载体位（行优先；PPM 每像素 R,G,B），支持 P2/P3/P5/P6。
 - **迭代器**：`ARC4(MD5("Seeding" || key))` 决定初始位置与跳过步长；头部 4 字节读完后用其中的 16-bit seed 重新加盐，并按剩余载荷长度自适应调整步长。
 - **加密/头部**：头部与载荷分别用 `ARC4(MD5("Encryption" || key))` 异或；头部为 `seed u16 LE + 编码后载荷长度 u16 LE`。
 - **ECC**：官方 `-e` 使用 (23,12,7) Golay 码，每 12 bit 数据编码为 23 bit、可纠正 3 bit 错误；提取时必须加 `--outguess-ecc`。
 
 ```bash
-# 带 key 的样本
+# 带 key 的 JPEG 样本
 misc_killer_picsteg_rs --outguess --outguess-password ctfkey 隐写.jpg
 
 # 官方默认 key（嵌入时未使用 -k）
-misc_killer_picsteg_rs --outguess 隐写.jpg
+misc_killer_picsteg_rs --outguess 隐写.ppm
 
 # -e Golay 纠错样本，并将二进制载荷写出
 misc_killer_picsteg_rs --outguess --outguess-password ctfkey --outguess-ecc --outguess-out payload.bin 隐写.jpg
@@ -408,7 +409,7 @@ misc_killer_picsteg_rs --outguess --outguess-password ctfkey --outguess-ecc --ou
     明文预览: OUTGUESS_SECRET_PAYLOAD_2026
 ```
 
-> **能力边界**：仅支持 JPEG，且必须是 baseline/extended sequential 的**单扫描** JPEG（OutGuess 的 patched libjpeg 只在该路径回调）；渐进式、算术编码或多扫描 JPEG 会明确报错。官方同样支持 PNM 载体，本工具暂不覆盖；官方可用 `-D` 嵌入第二个数据集，本工具目前只提取主数据集（`-d`）。OutGuess 载荷本身没有魔数或校验和：错误 key 通常因头部长度越界报错，但也可能解出随机字节，需结合题目上下文研判；`-e` 样本未加 `--outguess-ecc` 时同样可能报错或输出乱码。另需注意：OutGuess 0.2 在最后一个字节可能把迭代器走到可用位末尾之外，官方实现会读取未初始化堆内存（行为未定义）；本工具以 0 补齐，末字节可能与官方 GUI 输出不一致。该功能不挂入 `--analyze`（依赖外部 key，属主动操作）。
+> **能力边界**：JPEG 必须是 baseline/extended sequential 的**单扫描** JPEG（OutGuess 的 patched libjpeg 只在该路径回调）；渐进式、算术编码或多扫描 JPEG 会明确报错。PNM 支持 P2/P3/P5/P6，但官方 OutGuess 仅按 `.ppm` 扩展名识别该处理器，PGM 内容需使用 `.ppm` 文件名；官方 0.2 的 PNM 嵌入在默认 foil 模式下会因空函数指针崩溃，生成样本需加 `-F-` 关闭 foil。官方可用 `-D` 嵌入第二个数据集，本工具目前只提取主数据集（`-d`）。OutGuess 载荷本身没有魔数或校验和：错误 key 通常因头部长度越界报错，但也可能解出随机字节，需结合题目上下文研判；`-e` 样本未加 `--outguess-ecc` 时同样可能报错或输出乱码。另需注意：OutGuess 0.2 在最后一个字节可能把迭代器走到可用位末尾之外，官方实现会读取未初始化堆内存（行为未定义）；本工具以 0 补齐，末字节可能与官方 GUI 输出不一致。该功能不挂入 `--analyze`（依赖外部 key，属主动操作）。
 
 ## JPEG DCT 域隐写分析
 
@@ -525,7 +526,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 | `--stegpy` | 启用 stegpy 载荷提取（PNG/BMP 像素、JPEG DCT、GIF 索引、WebP、WAV，自动识别 1/2/4 位） |
 | `--stegpy-password <口令>` | stegpy 加密载荷解密口令（配合 `--stegpy`） |
 | `--stegpy-out <路径>` | 将 stegpy 提取的隐藏文件写入该路径；缺省时打印到 stdout |
-| `--outguess` | 启用 OutGuess 0.2 JPEG 载荷提取（可选 key，支持 `-e` Golay 纠错） |
+| `--outguess` | 启用 OutGuess 0.2 JPEG/PNM 载荷提取（可选 key，支持 `-e` Golay 纠错） |
 | `--outguess-password <key>` | OutGuess 提取 key，缺省为官方默认值 `Default key` |
 | `--outguess-ecc` | 按 `-e` Golay 纠错模式解码（样本用 `outguess -e` 生成时必须指定） |
 | `--outguess-out <路径>` | 将 OutGuess 提取的载荷写入该路径；缺省时打印到 stdout |
@@ -544,6 +545,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **PNG**：完整支持 LSB 分析、LSB 卡方攻击、位平面可视化、PNG 结构完整性审计、文本块元数据、IHDR 爆破、文件雕刻、Camouflage 隐藏文件还原、stegpy 载荷提取，以及 wbStego 载荷提取（含 4.x 块加密与 2.x/3.x legacy 解密）
 - **BMP**：完整支持 LSB 分析、LSB 卡方攻击、位平面可视化、stegpy 载荷提取，以及 wbStego 载荷提取（含 4.x 块加密、2.x/3.x legacy 解密/爆破与 even 逆散布）
 - **JPEG/JPG**：支持元数据段扫描（EXIF/XMP/COM 等）、JSteg（DCT 域 LSB）载荷提取、F5 确定性提取与口令字典爆破、stegpy 载荷提取（含加密）、OutGuess 0.2 载荷提取（key/ECC）、steghide 口令字典爆破与完整嵌入文件提取，以及基于校准攻击的 F5/steghide 启发式盲检测
+- **PNM（P2/P3/P5/P6）**：支持 OutGuess 0.2 载荷提取（key/ECC；官方仅按 `.ppm` 扩展名识别该处理器）
 - **GIF**：支持 stegpy 载荷提取（调色板索引通路，含多帧跨帧载荷；逐帧局部调色板载体不支持）
 - **WebP**：支持 stegpy 载荷提取（无损 WebP 的 RGB 像素通路）
 - **WAV**：支持 stegpy 载荷提取（音频通路，按官方约定跳过前 10000 字节头部）
@@ -563,7 +565,7 @@ jpeg-dct: 结论=未发现明显异常 归因=不确定 可疑度=0/100
 - **F5 字典爆破**：逐候选口令复用 F5 提取；错误口令会使头部长度越界或 k 非法而报错，这些候选被跳过，结构通过后再做载荷可打印复核，命中即返回并记录尝试次数。
 - **even 逆散布**：读内层长度 `inner` 与载体容量 `avail`，算 `spacing=avail/(inner+5)-1`；内层 3 字节长度前缀原样保留，对其余字节用 `error` 浮点累加（`error<1` 保留并加 spacing，否则减 1 跳过填充），全程不依赖随机填充内容即可还原原始帧。
 - **stegpy 提取**：PNG/BMP 按 RGB 展平后从首字节 bit4/bit5 读位深，按 `host[i::divisor]` 交错规则逆推消息；JPEG 读取 Y/Cb/Cr 量化 DCT 块，遍历 AC 系数（首系数存位深）；GIF 按调色板索引逐帧解码并复刻透明/处置合成，再把重复颜色索引归一化；WebP 解码为 RGB；WAV 跳过前 10000 字节头部；可选 `salt + Fernet` 解密（PBKDF2-HMAC-SHA256 10 万次派生密钥，HMAC 校验后 AES-128-CBC 解密）。
-- **OutGuess 提取**：按 libjpeg MCU 顺序遍历量化 DCT 自然序系数（跳过 0 与 +1）得到载体位集合；`ARC4(MD5("Seeding"/"Encryption" || key))` 分别驱动位选择迭代器与异或流，头部读出 seed 与载荷长度后重新加盐并按剩余长度自适应调整步长；`-e` 样本按 (23,12,7) Golay 码解码并校验自描述填充。
+- **OutGuess 提取**：JPEG 按 libjpeg MCU 顺序遍历量化 DCT 自然序系数（跳过 0 与 +1）；PNM 直接按行优先取每个图像字节的 LSB。`ARC4(MD5("Seeding"/"Encryption" || key))` 分别驱动位选择迭代器与异或流，头部读出 seed 与载荷长度后重新加盐并按剩余长度自适应调整步长；`-e` 样本按 (23,12,7) Golay 码解码并校验自描述填充。
 - **Camouflage 还原**：从 PNG 尾部固定偏移读出附加数据起点与密文长度，用内置周期性密钥流做循环 XOR 还原隐藏文件；版本、口令、文件名三个文本字段按「先 0x20 截断、再密钥流前缀 XOR」还原。
 - **DCT 盲检测**：对裁剪后用同一量化表重压缩得到的「校准参考图」，比较其与待测图在零系数占比、直方图、块间共现、块间变化、块效应五个维度的偏离，经显著性门控汇总为 0–100 的可疑度并启发式归因。
 

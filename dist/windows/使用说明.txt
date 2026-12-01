@@ -45,7 +45,7 @@
   10 Camouflage 还原     11 wbStego 提取       12 wbStego 字典爆破
   13 JPEG JSteg 提取     14 F5 提取            15 F5 字典爆破
   16 steghide 字典爆破   17 steghide 完整提取  18 JPEG DCT 盲检测
-  19 stegpy 载荷提取     20 OutGuess 载荷提取
+  19 stegpy 载荷提取     20 OutGuess 载荷提取（JPEG/PNM）
 
 【支持的图片与典型能力】
   PNG/BMP：LSB 检测、卡方、位平面、PNG 结构审计、IHDR 宽高爆破、
@@ -54,6 +54,7 @@
   JPEG：   JSteg 提取、F5 提取/爆破、steghide 提取/爆破、DCT 盲检测、
            stegpy 提取（DCT 交流系数通路）、OutGuess 0.2 提取
            （key 可选，-e Golay 纠错样本需选 ECC）
+  PNM：    OutGuess 0.2 提取（P2/P3/P5/P6，key 可选，-e 需选 ECC）
   GIF/WebP/WAV：
            stegpy 提取（GIF 调色板索引通路、WebP 像素通路、
            WAV 音频通路，均自动识别位深）

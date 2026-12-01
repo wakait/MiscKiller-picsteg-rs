@@ -40,7 +40,7 @@ echo  [16] steghide password dictionary crack
 echo  [17] steghide full extraction (known password)
 echo  [18] JPEG DCT-domain blind detection (F5/steghide heuristic)
 echo  [19] stegpy payload extract (PNG/BMP/JPEG/GIF/WebP/WAV, optional password)
-echo  [20] OutGuess payload extract (JPEG, key, optional -e ECC)
+echo  [20] OutGuess payload extract (JPEG/PNM, key, optional -e ECC)
 echo   [0] Exit
 echo ============================================================
 set /p choice=Enter option number and press Enter:
@@ -51,7 +51,7 @@ rem List available images
 echo.
 echo Images in "%IMG_DIR%":
 set /a hasimg=0
-for /r "%IMG_DIR%" %%f in (*.png *.bmp *.jpg *.jpeg) do (
+for /r "%IMG_DIR%" %%f in (*.png *.bmp *.jpg *.jpeg *.ppm *.pgm *.pnm) do (
     if exist "%%~f" (
         echo     %%~nxf
         set /a hasimg=1
