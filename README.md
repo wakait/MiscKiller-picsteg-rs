@@ -420,6 +420,69 @@ misc_killer_picsteg_rs --outguess --outguess-second-key secondkey --outguess-der
     明文预览: OUTGUESS_SECRET_PAYLOAD_2026
 ```
 
+### 第二数据集提取示例
+
+官方用 `-K/-D` 嵌入第二份数据，通常同时加 `-E` 让 Golay 码容忍与第一份数据的锁定位冲突：
+
+```bash
+outguess -k ctfkey -d first.txt -K secondkey -D second.txt -E cover.jpg two.jpg
+```
+
+**① 只知道第二 key**：只给 `--outguess-second-key`，`--outguess-second-ecc` 对应官方 `-E`：
+
+```bash
+misc_killer_picsteg_rs --outguess --outguess-second-key secondkey \
+  --outguess-second-ecc --outguess-second-out second.bin 双数据集.jpg
+```
+
+```text
+[+] OutGuess 第二数据集：大小=29 字节 ECC=是
+    明文预览: OUTGUESS_SECOND_DATASET_2026
+[i] 已将 29 字节载荷写入 second.bin
+```
+
+**② 两份 key 都知道**：同时给出 `--outguess-password` 与 `--outguess-second-key`，用两个输出参数分别落盘：
+
+```bash
+misc_killer_picsteg_rs --outguess --outguess-password ctfkey \
+  --outguess-second-key secondkey --outguess-second-ecc \
+  --outguess-out first.bin --outguess-second-out second.bin 双数据集.jpg
+```
+
+```text
+[+] OutGuess 主数据集：大小=29 字节 ECC=否
+    明文预览: OUTGUESS_SECRET_PAYLOAD_2026
+[i] 已将 29 字节载荷写入 first.bin
+[+] OutGuess 第二数据集：大小=29 字节 ECC=是
+    明文预览: OUTGUESS_SECOND_DATASET_2026
+[i] 已将 29 字节载荷写入 second.bin
+```
+
+**③ 第二 key 使用官方 `-x` 派生**：`--outguess-derive N` 依次尝试 `key`、`key1` … `keyN`，命中后打印实际使用的 key：
+
+```bash
+misc_killer_picsteg_rs --outguess --outguess-second-key secondkey \
+  --outguess-derive 1 --outguess-second-ecc \
+  --outguess-second-out second.bin 双数据集-派生.jpg
+```
+
+```text
+[i] 第二数据集命中派生 key："secondkey1"
+[+] OutGuess 第二数据集：大小=29 字节 ECC=是
+    明文预览: OUTGUESS_SECOND_DATASET_2026
+[i] 已将 29 字节载荷写入 second.bin
+```
+
+**④ PNM 双数据集**：用法相同；官方生成 PNM 样本时必须加 `-F-` 关闭 foil（否则官方 0.2 会空指针崩溃）：
+
+```bash
+outguess -F- -k ctfkey -d first.txt -K secondkey -D second.txt -E cover.ppm two.ppm
+misc_killer_picsteg_rs --outguess --outguess-second-key secondkey \
+  --outguess-second-ecc --outguess-second-out second.bin two.ppm
+```
+
+> 说明：双数据集模式下若未指定输出路径，工具只显示预览，避免两份二进制拼接到 stdout；只提取第二数据集时可省略 `--outguess-second-out`，载荷会写到 stdout，也可用 `--outguess-out` 作为输出路径简写。第一份用 `-e`、第二份用 `-E` 时，分别加 `--outguess-ecc` 与 `--outguess-second-ecc`。
+
 > **能力边界**：JPEG 必须是 baseline/extended sequential 的**单扫描** JPEG（OutGuess 的 patched libjpeg 只在该路径回调）；渐进式、算术编码或多扫描 JPEG 会明确报错。PNM 支持 P2/P3/P5/P6，但官方 OutGuess 仅按 `.ppm` 扩展名识别该处理器，PGM 内容需使用 `.ppm` 文件名；官方 0.2 的 PNM 嵌入在默认 foil 模式下会因空函数指针崩溃，生成样本需加 `-F-` 关闭 foil。第二数据集通常依赖 `-E` Golay 纠错容忍锁定位冲突，未使用 ECC 的第二数据集可能无法嵌入或提取；`--outguess-derive` 与官方 `-x` 一样按候选顺序返回首个通过结构校验的结果，OutGuess 无校验和，非 ECC 场景下的误命中无法完全排除。单独提取第二数据集时也可以直接把它当作主 key：`--outguess-password secondkey --outguess-ecc`（官方检索本身与数据集序号无关）。OutGuess 载荷本身没有魔数或校验和：错误 key 通常因头部长度越界报错，但也可能解出随机字节，需结合题目上下文研判；`-e` 样本未加 `--outguess-ecc` 时同样可能报错或输出乱码。另需注意：OutGuess 0.2 在最后一个字节可能把迭代器走到可用位末尾之外，官方实现会读取未初始化堆内存（行为未定义）；本工具以 0 补齐，末字节可能与官方 GUI 输出不一致。该功能不挂入 `--analyze`（依赖外部 key，属主动操作）。
 
 ## JPEG DCT 域隐写分析
