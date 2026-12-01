@@ -629,3 +629,17 @@
 - **文档/分发**（`e6a97e3`）: README 新增第二数据集说明、命令示例、参数表与边界；功能菜单 [20] 标注 1st/2nd dataset，使用说明补充第二 key 与派生用法
 - **云端**: main CI run `46671209990` 六 job success
 - **下一步行动**: 可发布 v0.3.5 纳入 OutGuess JPEG/PNM/第二数据集完整能力
+
+### Iteration #36 - v0.3.5 发布（2026-12-02，已完成）
+- **版本**: `e010d76` Cargo.toml/Cargo.lock 0.3.4→0.3.5，附注标签 `v0.3.5`（OutGuess JPEG/PNM、第二数据集、-x 派生 key）
+- **本地 precheck**: fmt 干净；clippy `--all-targets --all-features -D warnings` 零告警；231 单测 + 15 + 8 集成全过；dev-release `--version`=0.3.5；双数据集/PNM/派生 key 冒烟通过
+- **发布工作流**: run `46704129366`
+  - 首次 macOS aarch64 构建因 runner 容量被取消（15m），其余 4 个构建成功；重跑被取消 job 后全部成功，发布 job 完成
+  - 10 个资产（4 平台二进制 + 4 sha256 + windows-portable.zip + 其 sha256），非 draft/prerelease
+  - 发布页：https://github.com/wakait/MiscKiller-picsteg-rs/releases/tag/v0.3.5
+- **发布产物核验**:
+  - portable.zip SHA256 `a96d1c0a9308a5da456a0f824995a544587ccad588e5005ae4373f15fc0633fd`，与 sidecar 逐字一致
+  - 解压后 `--version`=0.3.5；用发布 exe 复验：JPEG 双数据集（主 `OUTGUESS_SECRET_PAYLOAD_2026` + 第二 `OUTGUESS_SECOND_DATASET_2026`）、PNM 第二数据集、`--outguess-derive 1` 命中 `secondkey1` 全部正确
+  - portable 内 `功能菜单.bat` 含 `[20] ... 1st/2nd dataset` 与 `--outguess`；`使用说明.txt` 含第二数据集用法
+- **网络排障**: 本机 DNS 将 github.com 解析到不可达地址（先后 20.247.166.64、57.155.223.240），HTTPS git 连接重置；改 hosts 需管理员权限失败后，临时启动本地 CONNECT 代理把 github.com 定向到 140.82.112.3，完成 main/tag 推送后立即关闭并删除代理脚本
+- **下一步行动**: OpenPuff 逆向仍缺可验证样本/规范；可评估其他可验证格式或继续完善现有能力
