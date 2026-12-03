@@ -28,7 +28,7 @@ md5 = "0.8"
 sha1 = "0.10"
 blowfish = "0.9"
 twofish = "0.7"
-cast5 = "0.11"
+cast5 = "0.12"
 
 # 云端构建闭环专用：接近 release 性能，但保留调试符号与行号，
 # 配合 RUST_BACKTRACE=1 可在云端/本地复现 panic 时定位到源码行。
